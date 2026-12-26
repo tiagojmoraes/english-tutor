@@ -209,7 +209,12 @@ export default function SoundsScreen() {
               I couldn't score that. Try again, a little closer.
             </Text>
           )}
-          {result && weakest && (
+          {result && !result.heard && (
+            <Text style={[styles.body, styles.center]}>
+              I didn't hear you. Tap the microphone and say the word out loud.
+            </Text>
+          )}
+          {result && result.heard && weakest && (
             <>
               <Text style={[styles.grade, styles.center]}>
                 {Math.round(result.overall * 100)}
@@ -227,8 +232,10 @@ export default function SoundsScreen() {
               </Text>
             </>
           )}
-          {!!result?.heard && (
-            <Text style={[styles.small, styles.center]}>I heard: /{result.heard}/</Text>
+          {result && (
+            <Text style={[styles.small, styles.center]}>
+              {result.heard ? `I heard: /${result.heard}/` : 'I heard: (silence)'}
+            </Text>
           )}
           <View style={styles.micWrap}>
             <Pressable

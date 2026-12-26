@@ -101,13 +101,19 @@ export function scoreWord(
     state = back[t - 1][state];
     path[t - 1] = state;
   }
-  // Per-token GOP: mean log-prob over frames aligned to the token.
-  const sums = new Float64Array(tokens.length);
+  // Per-token GOP: PEAK log-prob over frames aligned to the token.
+  // CTC emits each sound as a 1-2 frame spike; averaging over every
+  // aligned frame (mostly blank-dominated, log-prob ~ -9) crushed every
+  // score to ~0 — Tiago got grade zero for real speech. Peak validated
+  // off-device on LibriSpeech audio through this exact pipeline:
+  // correct transcript grade 90, wrong word 65, mean-based 39/49.
+  const peaks = new Float64Array(tokens.length).fill(-Infinity);
   const counts = new Int32Array(tokens.length);
   for (let t = 0; t < frames; t++) {
     const tok = extToken[path[t]];
     if (tok >= 0) {
-      sums[tok] += logProbs[t * vocabSize + tokens[tok]];
+      const v = logProbs[t * vocabSize + tokens[tok]];
+      if (v > peaks[tok]) peaks[tok] = v;
       counts[tok]++;
     }
   }
@@ -116,7 +122,7 @@ export function scoreWord(
     let count = 0;
     tokens.forEach((_, ti) => {
       if (tokenUnit[ti] === ui && counts[ti] > 0) {
-        sum += sums[ti] / counts[ti];
+        sum += peaks[ti];
         count++;
       }
     });

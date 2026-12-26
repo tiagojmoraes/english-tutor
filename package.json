@@ -23,7 +23,7 @@
   "name": "english-tutor",
   "private": true,
   "scripts": {
-    "android": "expo start --android",
+    "android": "expo run:android",
     "start": "expo start",
     "typecheck": "tsc --noEmit"
   },

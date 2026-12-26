@@ -89,6 +89,22 @@ export async function recognize(
     else if (v > 1) mono16k[i] = 1;
     else if (v < -1) mono16k[i] = -1;
   }
+  // Peak-normalize + trim silence: phone mic level varies wildly and
+  // long silence before/after the word poisons CTC alignment (tokens
+  // forced into silent frames score ~0). No CMVN: verified off-device
+  // raw fbank decodes as well as CMVN and is amplitude-invariant.
+  let peak = 0;
+  for (let i = 0; i < mono16k.length; i++) peak = Math.max(peak, Math.abs(mono16k[i]));
+  if (peak < 0.002) throw new Error("I didn't hear you — try again, a little closer");
+  const gain = 0.9 / peak;
+  for (let i = 0; i < mono16k.length; i++) mono16k[i] *= gain;
+  const thresh = 0.03;
+  let first = 0;
+  let last = mono16k.length - 1;
+  while (first < last && Math.abs(mono16k[first]) < thresh) first++;
+  while (last > first && Math.abs(mono16k[last]) < thresh) last--;
+  const pad = 1600; // 100ms context each side
+  mono16k = mono16k.slice(Math.max(0, first - pad), Math.min(mono16k.length, last + pad));
   const fbank = computeFbank(mono16k);
   const frames = Math.min(fbank.frames, MAX_FRAMES);
   const features = fbank.features.slice(0, frames * 80);
