@@ -213,8 +213,8 @@ export default function SoundsScreen() {
     async (rate: number) => {
       setListenMsg(rate < 1 ? 'Loading slow pronunciation…' : 'Loading pronunciation…');
       try {
-        await playPronunciation(word.text, rate);
-        setListenMsg('');
+        const note = await playPronunciation(word.text, rate);
+        setListenMsg(note ?? '');
       } catch (e) {
         setListenMsg(e instanceof Error ? e.message : 'No pronunciation available.');
       }
