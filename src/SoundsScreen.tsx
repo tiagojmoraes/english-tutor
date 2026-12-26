@@ -157,11 +157,22 @@ export default function SoundsScreen() {
       {(phase === 'ready' || phase === 'recording' || phase === 'scoring') && (
         <>
           {result && weakest && (
-            <Text style={[styles.body, styles.center]}>
-              {weakest.color === 'good'
-                ? 'That sounded clear. Beautiful.'
-                : `I understood you.\nLet's work on this sound: ${weakest.unit}`}
-            </Text>
+            <>
+              <Text style={[styles.grade, styles.center]}>
+                {Math.round(result.overall * 100)}
+                <Text style={styles.gradeMax}> / 100</Text>
+              </Text>
+              <Text style={[styles.small, styles.center]}>
+                {result.units
+                  .map((u) => `${u.unit} ${Math.round(u.score * 100)}`)
+                  .join('   ')}
+              </Text>
+              <Text style={[styles.body, styles.center]}>
+                {weakest.color === 'good'
+                  ? 'That sounded clear. Beautiful.'
+                  : `I understood you.\nLet's work on this sound: ${weakest.unit}`}
+              </Text>
+            </>
           )}
           {!!result?.heard && (
             <Text style={[styles.small, styles.center]}>I heard: /{result.heard}/</Text>
@@ -206,6 +217,8 @@ const styles = StyleSheet.create({
   small: { color: '#7e93ad', fontSize: 14, marginBottom: 10 },
   error: { color: '#ff5d8f', fontSize: 15, marginTop: 14 },
   ipa: { fontSize: 40, fontWeight: '800', textAlign: 'center', letterSpacing: 3, marginBottom: 22 },
+  grade: { color: '#43ffa1', fontSize: 56, fontWeight: '900', lineHeight: 60, marginBottom: 4 },
+  gradeMax: { color: '#7e93ad', fontSize: 22, fontWeight: '800' },
   neutral: { color: '#d7e6f5' },
   good: { color: '#43ffa1' },
   mid: { color: '#ffd166' },
