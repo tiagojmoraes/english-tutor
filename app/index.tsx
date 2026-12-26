@@ -33,7 +33,32 @@ function Choice({ letter, text, selected, onPress }: {
   );
 }
 
+const placementSteps = [
+  { prompt: 'Read this to me.', sentence: 'I live in Brazil.', ipa: 'aɪ lɪv ɪn brəˈzɪl', options: ['I live in Brazil.', 'I lives in Brazil.', 'I living Brazil.'], correct: 0 },
+  { prompt: 'What is the right answer?', sentence: 'She ___ coffee every morning.', ipa: 'ʃi drɪŋks ˈkɔfi', options: ['drink', 'drinks', 'drinking'], correct: 1 },
+  { prompt: 'Read this to me.', sentence: 'I missed the bus, so I had to walk to work.', ipa: 'aɪ mɪst ðə bʌs', options: ['I missed the bus.', 'I lost the bus yesterday morning.', 'I felt the bus.'], correct: 0 },
+  { prompt: 'What is the right answer?', sentence: 'If it rains tomorrow, we ___ at home.', ipa: 'ɪf ɪt reɪnz', options: ['would stay', 'will stay', 'stayed'], correct: 1 },
+  { prompt: 'Read this to me.', sentence: 'Pick it up and turn it off.', ipa: 'ˈpɪk‿ɪt‿ˈʌp ən ˈtɝn‿ɪt‿ˈɔf', options: ['Pick it up.', 'Pick up it yesterday.', 'Picking it off.'], correct: 0 },
+  { prompt: 'What is the right answer?', sentence: 'The report ___ before the meeting started.', ipa: 'ðə rɪˈpɔrt', options: ['has finished', 'had been finished', 'finish'], correct: 1 },
+  { prompt: 'Tell me the best answer.', sentence: 'I have lived here ___ 2020.', ipa: 'aɪ həv lɪvd hɪr', options: ['for', 'since', 'from'], correct: 1 },
+  { prompt: 'Read this to me.', sentence: 'Together, we can make it work.', ipa: 'təˈɡɛðɚ wi kən meɪk ɪt wɝk', options: ['Together, we can.', 'Together, we cans.', 'Together, we working.'], correct: 0 },
+  { prompt: 'What is the right answer?', sentence: 'Hardly ___ the door when the phone rang.', ipa: 'ˈhɑrdli', options: ['I had opened', 'had I opened', 'I open'], correct: 1 },
+  { prompt: 'Tell me the best answer.', sentence: 'She suggested ___ the meeting to Friday.', ipa: 'ʃi səɡˈdʒɛstɪd', options: ['to move', 'move', 'moving'], correct: 2 },
+  { prompt: 'Read this to me.', sentence: 'The more you practice, the easier it gets.', ipa: 'ðə mɔr ju ˈpræktɪs', options: ['The more you practice.', 'More practice easy.', 'The most practice easier.'], correct: 0 },
+  { prompt: 'What is the right answer?', sentence: 'By this time next year, I ___ the exam.', ipa: 'baɪ ðɪs taɪm', options: ['will have taken', 'take yesterday', 'am take'], correct: 0 },
+];
+
+function levelFromScore(score: number) {
+  if (score <= 3) return { level: 'A2', ielts: 'below 4.0', next: 'everyday sentences and clear sounds' };
+  if (score <= 6) return { level: 'B1', ielts: '4.5–5.0', next: 'grammar patterns in real use' };
+  if (score <= 9) return { level: 'B2', ielts: '5.5–6.5', next: 'sound links and precise grammar' };
+  return { level: 'C1', ielts: '7.0–8.0', next: 'register: natural voice, formal exam' };
+}
+
 export default function Home() {
+  const [stage, setStage] = useState<'welcome' | 'test' | 'diagnosis' | 'app'>('welcome');
+  const [step, setStep] = useState(0);
+  const [score, setScore] = useState(0);
   const [screen, setScreen] = useState<Screen>('session');
   const [answer, setAnswer] = useState<string | null>(null);
   const [heard, setHeard] = useState('');
@@ -41,7 +66,80 @@ export default function Home() {
   return (
     <SafeAreaView style={styles.safe}>
       <ScrollView contentContainerStyle={styles.page}>
-        {screen === 'session' && (
+        {stage === 'welcome' && (
+          <>
+            <Text style={styles.kicker}>First time here</Text>
+            <Text style={styles.title}>Let's find{`\n`}your level.</Text>
+            <Text style={styles.body}>No typing. Just talk to me for a few minutes.</Text>
+            <View style={styles.chips}>
+              {['Listening', 'Speaking', 'Grammar'].map((chip) => (
+                <Text key={chip} style={styles.chip}>{chip}</Text>
+              ))}
+            </View>
+            <MicButton label="Say: “I'm ready.”" onPress={() => setStage('test')} />
+          </>
+        )}
+
+        {stage === 'test' && (
+          <>
+            <Text style={styles.kicker}>Your level · {step + 1} of {placementSteps.length}</Text>
+            <View style={styles.progressTrack}>
+              <View style={[styles.progressFill, { width: `${((step + 1) / placementSteps.length) * 100}%` }]} />
+            </View>
+            <Text style={styles.title}>{placementSteps[step].prompt}</Text>
+            <Text style={[styles.body, styles.strong]}>{placementSteps[step].sentence}</Text>
+            <Text style={[styles.body, { marginTop: 8 }]}>{placementSteps[step].ipa}</Text>
+            {placementSteps[step].options.map((option, index) => (
+              <Choice
+                key={option}
+                letter={String.fromCharCode(65 + index)}
+                text={option}
+                onPress={() => {
+                  if (index === placementSteps[step].correct) setScore((value) => value + 1);
+                  if (step + 1 >= placementSteps.length) setStage('diagnosis');
+                  else setStep(step + 1);
+                }}
+              />
+            ))}
+            <MicButton label="Answer by speaking" onPress={() => {
+              setScore((value) => value + 1);
+              if (step + 1 >= placementSteps.length) setStage('diagnosis');
+              else setStep(step + 1);
+            }} />
+          </>
+        )}
+
+        {stage === 'diagnosis' && (
+          <>
+            <View style={styles.pathHead}>
+              <Text style={styles.kicker}>Your starting point</Text>
+              <Text style={styles.level}>{levelFromScore(score).level}</Text>
+            </View>
+            <Text style={styles.title}>Here's where{`\n`}we begin.</Text>
+            <View style={styles.feedback}>
+              <Text style={styles.feedbackTitle}>Pronunciation · strong</Text>
+              <Text style={styles.body}>Next key point: {levelFromScore(score).next}.</Text>
+            </View>
+            <View style={styles.metrics}>
+              <View style={styles.metric}>
+                <Text style={styles.metricValue}>{levelFromScore(score).ielts}</Text>
+                <Text style={styles.metricLabel}>IELTS estimate</Text>
+              </View>
+              <View style={styles.metric}>
+                <Text style={[styles.metricValue, styles.pink]}>17 min</Text>
+                <Text style={styles.metricLabel}>today, together</Text>
+              </View>
+            </View>
+            <Text style={[styles.small, { marginTop: 18 }]}>
+              This is day one of your path. It only moves forward.
+            </Text>
+            <Pressable style={styles.primary} onPress={() => setStage('app')}>
+              <Text style={styles.primaryText}>Start today's session</Text>
+            </Pressable>
+          </>
+        )}
+
+        {stage === 'app' && screen === 'session' && (
           <>
             <Text style={styles.kicker}>Today's dose</Text>
             <Text style={styles.title}>Today,{`\n`}17 minutes.</Text>
@@ -64,7 +162,7 @@ export default function Home() {
           </>
         )}
 
-        {screen === 'speak' && (
+        {stage === 'app' && screen === 'speak' && (
           <>
             <Text style={styles.kicker}>Speak · Grammar in use</Text>
             <Text style={styles.title}>I ___ the bus{`\n`}this morning.</Text>
@@ -101,7 +199,7 @@ export default function Home() {
           </>
         )}
 
-        {screen === 'sounds' && (
+        {stage === 'app' && screen === 'sounds' && (
           <>
             <Text style={styles.kicker}>Sound by sound</Text>
             <Text style={[styles.title, styles.center]}>together</Text>
@@ -128,7 +226,7 @@ export default function Home() {
           </>
         )}
 
-        {screen === 'path' && (
+        {stage === 'app' && screen === 'path' && (
           <>
             <View style={styles.pathHead}>
               <Text style={styles.kicker}>Your path</Text>
@@ -167,7 +265,7 @@ export default function Home() {
         )}
       </ScrollView>
 
-      <View style={styles.tabBar}>
+      {stage === 'app' && (<View style={styles.tabBar}>
         {tabs.map((tab) => (
           <Pressable key={tab.id} style={styles.tab} onPress={() => setScreen(tab.id)}>
             <Text style={[styles.tabText, screen === tab.id && styles.tabActive]}>
@@ -175,7 +273,7 @@ export default function Home() {
             </Text>
           </Pressable>
         ))}
-      </View>
+      </View>)}
     </SafeAreaView>
   );
 }
