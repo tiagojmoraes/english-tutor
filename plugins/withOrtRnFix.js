@@ -18,7 +18,7 @@ module.exports = (config) =>
         const src = fs.readFileSync(gradle, 'utf8');
         const patched = src.replace(
           'if (VersionNumber.parse(REACT_NATIVE_VERSION) < VersionNumber.parse("0.71"))',
-          'if (false) // patched: RN >= 0.71, VersionNumber API removed',
+          'if (false)',
         );
         if (patched !== src) fs.writeFileSync(gradle, patched);
       }
