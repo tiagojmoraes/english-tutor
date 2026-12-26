@@ -1,12 +1,30 @@
 // CTC forced alignment (Viterbi) of the expected phoneme tokens against
-// frame log-probs, then a GOP-style score per display unit: mean log-prob
-// of its tokens over the frames aligned to them.
+// frame log-probs, then a GOP-style score per display unit: peak log-prob
+// in the aligned span, variant-aware, logistic-graded (calibration v2).
 //
 // Honest v1 note: this is ZIPA + our alignment only. The Pronunciada system
 // (adapters + calibration on top of the same ZIPA) scores ~0.840 vs ~0.621
 // for ZIPA with standard GOP on their benchmark, so these colors are a
 // first measurement, not a calibrated judgment. Calibration comes later.
 import { VOCAB, Word, unitTokens } from './words';
+
+// Accepted native/learner variants per unit (partial credit, -1 nat).
+const VARIANTS: Record<string, string[]> = {
+  'ʊ': ['o', 'u'], 'ə': ['a', 'ʌ'], 't': ['ɾ', 'd'], 'ɹ': ['r'],
+  'ɚ': ['ə'], 'ɝ': ['ɜ'], 'ɪ': ['i'], 'ɛ': ['e'], 'ɔ': ['o', 'ɑ'],
+  'æ': ['ɛ'], 'ð': ['d'], 'θ': ['t'], 'ŋ': ['n'], 'ɑ': ['ɔ'],
+  'ʌ': ['a', 'ə'], 'eɪ': ['e'], 'oʊ': ['o'], 'aɪ': ['a'], 'aʊ': ['a'],
+  'w': ['ʊ'], 'd': ['ɾ'],
+};
+
+// Softer logistic grade from peak GOP log-prob. exp(gop) was razor-
+// harsh: a clearly-heard accented sound (peak -2.8) scored 6/100 and
+// Tiago's close "woman" (/omana/ heard) graded 14. Logistic center
+// -3.5, scale 1.2: peak 0 -> 95, -0.75 -> 91, -1.8 -> 80, -2.8 -> 64,
+// -4.6 -> 29, -9 -> 1. Correct ~75-95, accented ~50-75, absent ~0.
+export function gradeFromGop(gop: number): number {
+  return 1 / (1 + Math.exp(-(gop + 3.5) / 1.2));
+}
 
 export type UnitScore = { unit: string; score: number; color: 'good' | 'mid' | 'work' };
 export type ScoreResult = {
@@ -101,38 +119,59 @@ export function scoreWord(
     state = back[t - 1][state];
     path[t - 1] = state;
   }
-  // Per-token GOP: PEAK log-prob over frames aligned to the token.
-  // CTC emits each sound as a 1-2 frame spike; averaging over every
-  // aligned frame (mostly blank-dominated, log-prob ~ -9) crushed every
-  // score to ~0 — Tiago got grade zero for real speech. Peak validated
-  // off-device on LibriSpeech audio through this exact pipeline:
-  // correct transcript grade 90, wrong word 65, mean-based 39/49.
-  const peaks = new Float64Array(tokens.length).fill(-Infinity);
-  const counts = new Int32Array(tokens.length);
+  // Per-unit GOP: PEAK log-prob over the frames aligned to the unit
+  // (CTC emits each sound as a 1-2 frame spike; averaging over blank-
+  // dominated frames crushed grades to zero). Variants: a native-like
+  // alternate realization (flap for t, o for ʊ, a for ə...) earns
+  // partial credit with a 1-nat penalty, searched in the unit's aligned
+  // span +-2 frames — the native-variants principle, not one ideal.
+  const spans = new Map<number, number[]>();
   for (let t = 0; t < frames; t++) {
     const tok = extToken[path[t]];
     if (tok >= 0) {
-      const v = logProbs[t * vocabSize + tokens[tok]];
-      if (v > peaks[tok]) peaks[tok] = v;
-      counts[tok]++;
+      const ui = tokenUnit[tok];
+      const arr = spans.get(ui) ?? [];
+      arr.push(t);
+      spans.set(ui, arr);
     }
   }
-  const unitScores: UnitScore[] = word.units.map((unit, ui) => {
+  const peakIn = (unit: string, lo: number, hi: number) => {
+    const ids = unitTokens(unit);
     let sum = 0;
-    let count = 0;
-    tokens.forEach((_, ti) => {
-      if (tokenUnit[ti] === ui && counts[ti] > 0) {
-        sum += peaks[ti];
-        count++;
-      }
-    });
-    // No aligned frame = sound not found in the audio.
-    const gop = count > 0 ? sum / count : -12;
-    const score = Math.exp(Math.max(gop, -12)); // 0..1-ish confidence
-    const color = score >= 0.45 ? 'good' : score >= 0.12 ? 'mid' : 'work';
+    for (const id of ids) {
+      let best = -Infinity;
+      for (let t = lo; t < hi; t++) best = Math.max(best, logProbs[t * vocabSize + id]);
+      sum += best;
+    }
+    return sum / ids.length;
+  };
+  const unitScores: UnitScore[] = word.units.map((unit, ui) => {
+    const ts = spans.get(ui);
+    if (!ts?.length) return { unit, score: gradeFromGop(-12), color: 'work' as const };
+    const lo = Math.max(0, Math.min(...ts) - 2);
+    const hi = Math.min(frames, Math.max(...ts) + 3);
+    let gop = peakIn(unit, lo, hi);
+    for (const variant of VARIANTS[unit] ?? []) {
+      gop = Math.max(gop, peakIn(variant, lo, hi) - 1.0);
+    }
+    const score = gradeFromGop(gop);
+    const color = score >= 0.65 ? 'good' : score >= 0.35 ? 'mid' : 'work';
     return { unit, score, color };
   });
+  // Overall: mean with the weakest unit at half weight — one hard sound
+  // shouldn't sink an otherwise clear word, but a wrong word (several
+  // weak units) still grades low. Validated off-device (LibriSpeech,
+  // single-phrase crop): correct 82, wrong words 23-58.
+  const weights = unitScores.map(() => 1);
+  if (unitScores.length > 2) {
+    let weakest = 0;
+    unitScores.forEach((u, i) => {
+      if (u.score < unitScores[weakest].score) weakest = i;
+    });
+    weights[weakest] = 0.5;
+  }
   const overall =
-    unitScores.reduce((a, u) => a + u.score, 0) / Math.max(unitScores.length, 1);
+    unitScores.reduce((a, u, i) => a + u.score * weights[i], 0) /
+    weights.reduce((a, w) => a + w, 0);
   return { units: unitScores, heard: greedyDecode(logProbs, frames, vocabSize), overall };
 }

@@ -240,6 +240,7 @@ export default function SoundsScreen() {
               {result.heard ? `I heard: /${result.heard}/` : 'I heard: (silence)'}
             </Text>
           )}
+          {!!audioDiag && <Text style={[styles.small, styles.center]}>{audioDiag}</Text>}
           <View style={styles.micWrap}>
             <Pressable
               style={[styles.mic, phase === 'recording' && styles.micRecording]}
@@ -272,7 +273,6 @@ export default function SoundsScreen() {
             <Text style={styles.secondaryText}>Test engine</Text>
           </Pressable>
           {!!testResult && <Text style={[styles.small, styles.center]}>{testResult}</Text>}
-          {!!audioDiag && <Text style={[styles.small, styles.center]}>{audioDiag}</Text>}
         </>
       )}
 
