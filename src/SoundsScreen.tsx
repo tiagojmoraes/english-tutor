@@ -2,7 +2,8 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { requestRecordingPermissionsAsync, setAudioModeAsync, useAudioStream } from 'expo-audio';
 import { WORDS, Word, dictionarySize, randomDictionaryWord } from './words';
-import { downloadModel, modelReady, recognize } from './model';
+import { downloadModel, modelReady, recognize, testEngine } from './model';
+import { readLastStep } from './diag';
 import { ScoreResult, scoreWord } from './score';
 import { saveAttempt } from './db';
 
@@ -20,6 +21,9 @@ export default function SoundsScreen() {
   const [word, setWord] = useState<Word>(() => WORDS[0]);
   const [result, setResult] = useState<ScoreResult | null>(null);
   const [error, setError] = useState('');
+  const [stepText, setStepText] = useState('');
+  const [lastStep, setLastStep] = useState('');
+  const [testResult, setTestResult] = useState('');
   const chunks = useRef<Float32Array[]>([]);
   const rateRef = useRef(16000);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -41,6 +45,22 @@ export default function SoundsScreen() {
     modelReady()
       .then((ok) => setPhase(ok ? 'ready' : 'needModel'))
       .catch(() => setPhase('needModel'));
+    void readLastStep().then(setLastStep);
+  }, []);
+
+  const runEngineTest = useCallback(async () => {
+    setTestResult('');
+    setError('');
+    setPhase('scoring');
+    try {
+      setTestResult(await testEngine(setStepText));
+    } catch (e) {
+      const detail = e instanceof Error ? e.message : String(e);
+      setTestResult(`Engine test failed: ${detail}`);
+    } finally {
+      setStepText('');
+      setPhase('ready');
+    }
   }, []);
 
   const startDownload = useCallback(async () => {
@@ -69,7 +89,7 @@ export default function SoundsScreen() {
       }
       chunks.current = [];
       if (total < rateRef.current * 0.3) throw new Error('short');
-      const { logProbs, frames, vocabSize } = await recognize(samples, rateRef.current);
+      const { logProbs, frames, vocabSize } = await recognize(samples, rateRef.current, setStepText);
       const scored = scoreWord(word, logProbs, frames, vocabSize);
       setResult(scored);
       saveAttempt(word.text, word.focus, scored.overall, scored.heard, JSON.stringify(scored.units));
@@ -77,6 +97,7 @@ export default function SoundsScreen() {
       const detail = e instanceof Error ? e.message : String(e);
       setError(`I couldn't analyze that. Try again. (${detail})`);
     } finally {
+      setStepText('');
       setPhase('ready');
     }
   }, [stream, word]);
@@ -197,7 +218,7 @@ export default function SoundsScreen() {
               {phase === 'recording'
                 ? 'Listening… tap when you finish'
                 : phase === 'scoring'
-                  ? 'Analyzing your sounds…'
+                  ? stepText || 'Analyzing your sounds…'
                   : result
                     ? "Try again. Let's try again."
                     : `Tap and say: “${word.text}”`}
@@ -206,9 +227,22 @@ export default function SoundsScreen() {
           <Pressable style={styles.primary} onPress={nextWord}>
             <Text style={styles.primaryText}>Next word</Text>
           </Pressable>
+          <Pressable
+            style={styles.secondary}
+            disabled={phase === 'scoring'}
+            onPress={() => void runEngineTest()}
+          >
+            <Text style={styles.secondaryText}>Test engine</Text>
+          </Pressable>
+          {!!testResult && <Text style={[styles.small, styles.center]}>{testResult}</Text>}
         </>
       )}
 
+      {!!lastStep && (
+        <Text style={[styles.error, styles.center]}>
+          Last step before crash: {lastStep}
+        </Text>
+      )}
       {!!error && <Text style={[styles.error, styles.center]}>{error}</Text>}
     </View>
   );
@@ -241,6 +275,11 @@ const styles = StyleSheet.create({
     alignItems: 'center', marginTop: 10,
   },
   primaryText: { color: '#04111d', fontSize: 17, fontWeight: '900' },
+  secondary: {
+    borderRadius: 16, paddingVertical: 12, alignItems: 'center', marginTop: 10,
+    borderWidth: 1, borderColor: '#2a4a6b',
+  },
+  secondaryText: { color: '#7e93ad', fontSize: 15, fontWeight: '800' },
   progressTrack: { height: 10, borderRadius: 5, backgroundColor: '#16263d', overflow: 'hidden', marginBottom: 14 },
   progressFill: { height: '100%', backgroundColor: '#43ffa1' },
 });

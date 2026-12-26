@@ -10,6 +10,7 @@
 // Native modules are lazy-required inside functions: importing ORT at
 // startup crashed the app on launch before any tab rendered.
 import { computeFbank, resampleTo16k } from './fbank';
+import { clearStep, markStep } from './diag';
 
 const MODEL_URL =
   'https://huggingface.co/anyspeech/zipa-small-crctc-500k/resolve/main/model.int8.onnx';
@@ -52,27 +53,53 @@ async function getSession(): Promise<any> {
   return session;
 }
 
+export type StepCallback = (step: string) => void;
+
 export async function recognize(
   samples: Float32Array,
   sampleRate: number,
+  onStep?: StepCallback,
 ): Promise<{ logProbs: Float32Array; frames: number; vocabSize: number }> {
+  const step = async (label: string) => {
+    onStep?.(label);
+    await markStep(label);
+  };
   if (!samples || samples.length === 0) throw new Error('No audio captured');
   if (!Number.isFinite(sampleRate) || sampleRate < 4000 || sampleRate > 192000) {
     throw new Error(`Bad sample rate: ${sampleRate}`);
   }
   // Cap at 8 seconds: one word never needs more, and it bounds memory.
   const capped = samples.length > sampleRate * 8 ? samples.slice(0, sampleRate * 8) : samples;
+  await step('Preparing audio…');
   const mono16k = resampleTo16k(capped, sampleRate);
   const { frames, features } = computeFbank(mono16k);
   if (frames < 5) throw new Error('Too short, try again');
+  for (let i = 0; i < features.length; i++) {
+    if (!Number.isFinite(features[i])) features[i] = 0;
+  }
+  await step('Opening engine…');
   const sess = await getSession();
+  await step('Engine ready. Analyzing…');
   const { Tensor } = require('onnxruntime-react-native');
   const x = new Tensor('float32', features, [1, frames, 80]);
   const xLens = new Tensor('int64', BigInt64Array.from([BigInt(frames)]), [1]);
   const out = await sess.run({ x, x_lens: xLens });
+  await step('Analysis done');
   const logProbsTensor = out.log_probs;
-  const outFrames = Number((out.log_probs_len.data as BigInt64Array)[0]);
+  if (!logProbsTensor) throw new Error(`No log_probs in output: ${Object.keys(out).join(',')}`);
+  const lenData = out.log_probs_len?.data as BigInt64Array | undefined;
+  const outFrames = lenData ? Number(lenData[0]) : logProbsTensor.dims[1];
   const data = logProbsTensor.data as Float32Array;
   const vocabSize = logProbsTensor.dims[2];
+  await clearStep();
   return { logProbs: data, frames: Math.min(outFrames, logProbsTensor.dims[1]), vocabSize };
+}
+
+// Diagnostic: create the ORT session and run inference on 1s of silence,
+// no microphone involved. Isolates engine vs audio capture.
+export async function testEngine(onStep?: StepCallback): Promise<string> {
+  const silence = new Float32Array(16000);
+  for (let i = 0; i < silence.length; i++) silence[i] = Math.sin(i / 20) * 0.01;
+  const { frames, vocabSize } = await recognize(silence, 16000, onStep);
+  return `Engine OK: ${frames} frames, ${vocabSize} sounds`;
 }
