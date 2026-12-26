@@ -1,0 +1,224 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { requestRecordingPermissionsAsync, setAudioModeAsync, useAudioStream } from 'expo-audio';
+import { WORDS, Word } from './words';
+import { downloadModel, modelReady, recognize } from './model';
+import { ScoreResult, scoreWord } from './score';
+import { saveAttempt } from './db';
+
+type Phase = 'checking' | 'needModel' | 'downloading' | 'ready' | 'recording' | 'scoring';
+
+function randomWord(except?: string): Word {
+  let w = WORDS[Math.floor(Math.random() * WORDS.length)];
+  while (w.text === except) w = WORDS[Math.floor(Math.random() * WORDS.length)];
+  return w;
+}
+
+export default function SoundsScreen() {
+  const [phase, setPhase] = useState<Phase>('checking');
+  const [progress, setProgress] = useState(0);
+  const [word, setWord] = useState<Word>(() => WORDS[0]);
+  const [result, setResult] = useState<ScoreResult | null>(null);
+  const [error, setError] = useState('');
+  const chunks = useRef<Float32Array[]>([]);
+  const rateRef = useRef(16000);
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const { stream } = useAudioStream({
+    sampleRate: 16000,
+    channels: 1,
+    encoding: 'float32',
+    onBuffer: (buffer) => {
+      rateRef.current = buffer.sampleRate;
+      chunks.current.push(new Float32Array(buffer.data.slice(0)));
+    },
+  });
+
+  useEffect(() => {
+    modelReady()
+      .then((ok) => setPhase(ok ? 'ready' : 'needModel'))
+      .catch(() => setPhase('needModel'));
+  }, []);
+
+  const startDownload = useCallback(async () => {
+    setPhase('downloading');
+    setError('');
+    try {
+      await downloadModel(setProgress);
+      setPhase('ready');
+    } catch (e) {
+      setError('Download failed. Check your connection and try again.');
+      setPhase('needModel');
+    }
+  }, []);
+
+  const stopAndScore = useCallback(async () => {
+    if (timer.current) clearTimeout(timer.current);
+    stream.stop();
+    setPhase('scoring');
+    try {
+      const total = chunks.current.reduce((a, c) => a + c.length, 0);
+      const samples = new Float32Array(total);
+      let offset = 0;
+      for (const c of chunks.current) {
+        samples.set(c, offset);
+        offset += c.length;
+      }
+      chunks.current = [];
+      if (total < rateRef.current * 0.3) throw new Error('short');
+      const { logProbs, frames, vocabSize } = await recognize(samples, rateRef.current);
+      const scored = scoreWord(word, logProbs, frames, vocabSize);
+      setResult(scored);
+      saveAttempt(word.text, word.focus, scored.overall, scored.heard, JSON.stringify(scored.units));
+    } catch {
+      setError("I couldn't hear that clearly. Try again, a little closer.");
+    }
+    setPhase('ready');
+  }, [stream, word]);
+
+  const startRecording = useCallback(async () => {
+    setError('');
+    setResult(null);
+    const perm = await requestRecordingPermissionsAsync();
+    if (!perm.granted) {
+      setError('I need the microphone to hear you.');
+      return;
+    }
+    await setAudioModeAsync({ allowsRecording: true, playsInSilentMode: true });
+    chunks.current = [];
+    await stream.start();
+    setPhase('recording');
+    timer.current = setTimeout(() => void stopAndScore(), 6000);
+  }, [stream, stopAndScore]);
+
+  const nextWord = useCallback(() => {
+    setWord((w) => randomWord(w.text));
+    setResult(null);
+    setError('');
+  }, []);
+
+  const weakest = result?.units.reduce((a, u) => (u.score < a.score ? u : a), result.units[0]);
+
+  return (
+    <View>
+      <Text style={styles.kicker}>Sound by sound · {word.focus}</Text>
+      <Text style={[styles.title, styles.center]}>{word.text}</Text>
+      <Text style={styles.ipa}>
+        {word.units.map((unit, i) => {
+          const color = result?.units[i]?.color;
+          return (
+            <Text
+              key={i}
+              style={
+                color === 'good'
+                  ? styles.good
+                  : color === 'mid'
+                    ? styles.mid
+                    : color === 'work'
+                      ? styles.needsWork
+                      : styles.neutral
+              }
+            >
+              {unit}
+            </Text>
+          );
+        })}
+      </Text>
+
+      {phase === 'checking' && <Text style={[styles.body, styles.center]}>One moment…</Text>}
+
+      {phase === 'needModel' && (
+        <>
+          <Text style={[styles.body, styles.center]}>
+            First time, I download my ears: 52 MB, once. After that I listen
+            on this phone only — your voice never leaves it.
+          </Text>
+          <Pressable style={styles.primary} onPress={() => void startDownload()}>
+            <Text style={styles.primaryText}>Download my ears (52 MB)</Text>
+          </Pressable>
+        </>
+      )}
+
+      {phase === 'downloading' && (
+        <>
+          <View style={styles.progressTrack}>
+            <View style={[styles.progressFill, { width: `${Math.round(progress * 100)}%` }]} />
+          </View>
+          <Text style={[styles.body, styles.center]}>
+            Downloading… {Math.round(progress * 100)}%
+          </Text>
+        </>
+      )}
+
+      {(phase === 'ready' || phase === 'recording' || phase === 'scoring') && (
+        <>
+          {result && weakest && (
+            <Text style={[styles.body, styles.center]}>
+              {weakest.color === 'good'
+                ? 'That sounded clear. Beautiful.'
+                : `I understood you.\nLet's work on this sound: ${weakest.unit}`}
+            </Text>
+          )}
+          {!!result?.heard && (
+            <Text style={[styles.small, styles.center]}>I heard: /{result.heard}/</Text>
+          )}
+          <View style={styles.micWrap}>
+            <Pressable
+              style={[styles.mic, phase === 'recording' && styles.micRecording]}
+              disabled={phase === 'scoring'}
+              onPress={() =>
+                phase === 'recording' ? void stopAndScore() : void startRecording()
+              }
+              accessibilityLabel={phase === 'recording' ? 'Stop' : 'Speak'}
+            >
+              <Text style={styles.micIcon}>🎙</Text>
+            </Pressable>
+            <Text style={styles.micLabel}>
+              {phase === 'recording'
+                ? 'Listening… tap when you finish'
+                : phase === 'scoring'
+                  ? 'Listening to you…'
+                  : result
+                    ? "Try again. Let's try again."
+                    : `Tap and say: “${word.text}”`}
+            </Text>
+          </View>
+          <Pressable style={styles.primary} onPress={nextWord}>
+            <Text style={styles.primaryText}>Next word</Text>
+          </Pressable>
+        </>
+      )}
+
+      {!!error && <Text style={[styles.error, styles.center]}>{error}</Text>}
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  kicker: { color: '#31e8ff', fontSize: 12, fontWeight: '800', letterSpacing: 2, textTransform: 'uppercase', marginBottom: 14 },
+  title: { color: '#f4fbff', fontSize: 44, fontWeight: '900', lineHeight: 48, marginBottom: 16 },
+  center: { textAlign: 'center' },
+  body: { color: '#b9c9dc', fontSize: 17, lineHeight: 25, marginBottom: 18 },
+  small: { color: '#7e93ad', fontSize: 14, marginBottom: 10 },
+  error: { color: '#ff5d8f', fontSize: 15, marginTop: 14 },
+  ipa: { fontSize: 40, fontWeight: '800', textAlign: 'center', letterSpacing: 3, marginBottom: 22 },
+  neutral: { color: '#d7e6f5' },
+  good: { color: '#43ffa1' },
+  mid: { color: '#ffd166' },
+  needsWork: { color: '#ff5d8f' },
+  micWrap: { alignItems: 'center', marginVertical: 22 },
+  mic: {
+    width: 92, height: 92, borderRadius: 46, backgroundColor: '#123a2e',
+    borderWidth: 2, borderColor: '#43ffa1', alignItems: 'center', justifyContent: 'center',
+  },
+  micRecording: { backgroundColor: '#4a1030', borderColor: '#ff5d8f' },
+  micIcon: { fontSize: 38 },
+  micLabel: { color: '#b9c9dc', fontSize: 15, marginTop: 12, textAlign: 'center' },
+  primary: {
+    backgroundColor: '#43ffa1', borderRadius: 16, paddingVertical: 16,
+    alignItems: 'center', marginTop: 10,
+  },
+  primaryText: { color: '#04111d', fontSize: 17, fontWeight: '900' },
+  progressTrack: { height: 10, borderRadius: 5, backgroundColor: '#16263d', overflow: 'hidden', marginBottom: 14 },
+  progressFill: { height: '100%', backgroundColor: '#43ffa1' },
+});

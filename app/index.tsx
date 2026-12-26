@@ -1,4 +1,6 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
+import SoundsScreen from '../src/SoundsScreen';
+import { loadPlacement, savePlacement } from '../src/db';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
@@ -62,6 +64,8 @@ export default function Home() {
   const [screen, setScreen] = useState<Screen>('session');
   const [answer, setAnswer] = useState<string | null>(null);
   const [heard, setHeard] = useState('');
+  useEffect(() => { if (loadPlacement()) setStage('app'); }, []);
+  useEffect(() => { if (stage === 'diagnosis') { const r = levelFromScore(score); savePlacement(r.level, r.ielts, score); } }, [stage, score]);
 
   return (
     <SafeAreaView style={styles.safe}>
@@ -199,32 +203,7 @@ export default function Home() {
           </>
         )}
 
-        {stage === 'app' && screen === 'sounds' && (
-          <>
-            <Text style={styles.kicker}>Sound by sound</Text>
-            <Text style={[styles.title, styles.center]}>together</Text>
-            <Text style={styles.ipa}>
-              <Text style={styles.good}>t</Text>
-              <Text style={styles.good}>ə</Text>
-              <Text style={styles.good}>ɡ</Text>
-              <Text style={styles.mid}>ɛ</Text>
-              <Text style={styles.needsWork}>ð</Text>
-              <Text style={styles.good}>ɚ</Text>
-            </Text>
-            <Text style={[styles.body, styles.center]}>
-              I understood you.{`\n`}Let's work on this sound: <Text style={styles.strong}>ð</Text>
-            </Text>
-            <View style={styles.compare}>
-              <Text style={styles.compareText}>Listen</Text>
-              <Text style={styles.compareDot}>·</Text>
-              <Text style={styles.compareText}>Speak</Text>
-              <Text style={styles.compareDot}>·</Text>
-              <Text style={styles.compareText}>Compare</Text>
-            </View>
-            <MicButton label="Try again. Let's try again." onPress={() => setHeard('together')} />
-            {!!heard && <Text style={styles.heard}>Your voice stays on this phone.</Text>}
-          </>
-        )}
+        {stage === 'app' && screen === 'sounds' && <SoundsScreen />}
 
         {stage === 'app' && screen === 'path' && (
           <>

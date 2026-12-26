@@ -1,17 +1,28 @@
 {
   "expo": {
     "android": {
-      "package": "com.tiagojmoraes.englishtutor"
+      "package": "com.tiagojmoraes.englishtutor",
+      "permissions": [
+        "android.permission.RECORD_AUDIO"
+      ]
     },
     "name": "English Tutor",
     "orientation": "portrait",
     "plugins": [
-      "expo-router"
+      "expo-router",
+      [
+        "expo-audio",
+        {
+          "microphonePermission": "English Tutor listens to your pronunciation on this phone only."
+        }
+      ],
+      "expo-sqlite",
+      "onnxruntime-react-native"
     ],
     "scheme": "englishtutor",
     "slug": "english-tutor",
     "userInterfaceStyle": "dark",
-    "version": "0.1.0",
+    "version": "0.2.0",
     "extra": {
       "router": {
         "asyncRoutes": {
