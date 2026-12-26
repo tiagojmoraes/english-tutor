@@ -9,7 +9,7 @@
         "foregroundImage": "./assets/adaptive-icon.png",
         "backgroundColor": "#0a101c"
       },
-      "versionCode": 2
+      "versionCode": 3
     },
     "name": "English Tutor",
     "orientation": "portrait",

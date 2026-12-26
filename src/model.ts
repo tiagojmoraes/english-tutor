@@ -42,13 +42,19 @@ export async function downloadModel(onProgress: (fraction: number) => void): Pro
 
 async function getSession(): Promise<any> {
   if (!session) {
+    // Verify the downloaded file before handing its path to native code:
+    // a missing/truncated file must be a JS error, never a native crash.
+    const info = await fs().getInfoAsync(modelPath());
+    if (!info.exists || info.size !== MODEL_BYTES) {
+      throw new Error(
+        `Model file missing or wrong size (${info.exists ? info.size : 'absent'}), download it again`,
+      );
+    }
+    await markStep(`Opening engine… ${modelPath()} (${info.size} bytes)`);
     const { InferenceSession } = require('onnxruntime-react-native');
-    session = await InferenceSession.create(modelPath().replace('file://', ''), {
-      executionProviders: ['cpu'],
-      graphOptimizationLevel: 'basic',
-      intraOpNumThreads: 2,
-      interOpNumThreads: 1,
-    });
+    // Absolute minimal create, NO options: invalid EP/option combos can
+    // native-crash some ORT RN builds. Defaults are CPU anyway.
+    session = await InferenceSession.create(modelPath().replace('file://', ''));
   }
   return session;
 }
