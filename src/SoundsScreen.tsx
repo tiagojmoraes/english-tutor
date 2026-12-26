@@ -30,7 +30,10 @@ export default function SoundsScreen() {
     encoding: 'float32',
     onBuffer: (buffer) => {
       rateRef.current = buffer.sampleRate;
-      chunks.current.push(new Float32Array(buffer.data.slice(0)));
+      const total = chunks.current.reduce((a, c) => a + c.length, 0);
+      if (total < buffer.sampleRate * 7) {
+        chunks.current.push(new Float32Array(buffer.data.slice(0)));
+      }
     },
   });
 
@@ -54,8 +57,8 @@ export default function SoundsScreen() {
 
   const stopAndScore = useCallback(async () => {
     if (timer.current) clearTimeout(timer.current);
-    stream.stop();
     setPhase('scoring');
+    try { await stream.stop(); } catch { /* already stopped */ }
     try {
       const total = chunks.current.reduce((a, c) => a + c.length, 0);
       const samples = new Float32Array(total);
@@ -70,10 +73,12 @@ export default function SoundsScreen() {
       const scored = scoreWord(word, logProbs, frames, vocabSize);
       setResult(scored);
       saveAttempt(word.text, word.focus, scored.overall, scored.heard, JSON.stringify(scored.units));
-    } catch {
-      setError("I couldn't hear that clearly. Try again, a little closer.");
+    } catch (e) {
+      const detail = e instanceof Error ? e.message : String(e);
+      setError(`I couldn't analyze that. Try again. (${detail})`);
+    } finally {
+      setPhase('ready');
     }
-    setPhase('ready');
   }, [stream, word]);
 
   const startRecording = useCallback(async () => {
@@ -134,11 +139,11 @@ export default function SoundsScreen() {
       {phase === 'needModel' && (
         <>
           <Text style={[styles.body, styles.center]}>
-            First time, I download my ears: 52 MB, once. After that I listen
+            First time, I download my ears: 71 MB, once. After that I listen
             on this phone only — your voice never leaves it.
           </Text>
           <Pressable style={styles.primary} onPress={() => void startDownload()}>
-            <Text style={styles.primaryText}>Download my ears (52 MB)</Text>
+            <Text style={styles.primaryText}>Download my ears (71 MB)</Text>
           </Pressable>
         </>
       )}
@@ -192,7 +197,7 @@ export default function SoundsScreen() {
               {phase === 'recording'
                 ? 'Listening… tap when you finish'
                 : phase === 'scoring'
-                  ? 'Listening to you…'
+                  ? 'Analyzing your sounds…'
                   : result
                     ? "Try again. Let's try again."
                     : `Tap and say: “${word.text}”`}

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { Component, ReactNode, useEffect, useState } from 'react';
 import { loadPlacement, savePlacement } from '../src/db';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
@@ -59,12 +59,35 @@ function levelFromScore(score: number) {
 
 // Sounds pulls native audio/ORT modules; require it only when the tab opens
 // so a native failure there can never crash app launch.
+class SoundsBoundary extends Component<{ children: ReactNode }, { failed: string }> {
+  state = { failed: '' };
+  static getDerivedStateFromError(e: Error) { return { failed: e.message }; }
+  render() {
+    if (this.state.failed) {
+      return (
+        <Text style={styles.body}>
+          Sounds hit a problem: {this.state.failed}. Close and reopen the app, then try again.
+        </Text>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 function LazySounds() {
   try {
     const SoundsScreen = require('../src/SoundsScreen').default;
-    return <SoundsScreen />;
-  } catch {
-    return <Text style={styles.body}>Sounds is unavailable right now. Try again in a moment.</Text>;
+    return (
+      <SoundsBoundary>
+        <SoundsScreen />
+      </SoundsBoundary>
+    );
+  } catch (e) {
+    return (
+      <Text style={styles.body}>
+        Sounds is unavailable right now: {e instanceof Error ? e.message : String(e)}
+      </Text>
+    );
   }
 }
 
