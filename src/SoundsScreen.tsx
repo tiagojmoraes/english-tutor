@@ -33,18 +33,52 @@ export default function SoundsScreen() {
   const [audioDiag, setAudioDiag] = useState('');
   const [listenMsg, setListenMsg] = useState('');
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [level, setLevel] = useState(0); // live input level 0..1 (peak)
+  const recordingRef = useRef(false);
+  const speechSeenRef = useRef(false);
+  const silenceMsRef = useRef(0);
+  const recordedMsRef = useRef(0);
+  const stopRef = useRef<() => void>(() => {});
 
   const { stream } = useAudioStream({
     sampleRate: 16000,
     channels: 1,
     // int16 + WAV file capture: onBuffer ArrayBuffers may arrive padded
     // to the native 100ms read capacity (time-stretched speech, grade 0).
-    // Buffers are only counted for diagnostics; samples come from the file.
+    // Samples come from the file; buffers drive the live level meter and
+    // silence auto-stop (Tiago's 5.9s recording was mostly silence).
     encoding: 'int16',
     onBuffer: (buffer) => {
       rateRef.current = buffer.sampleRate;
       bufferCount.current += 1;
       bufferBytes.current += buffer.data.byteLength;
+      if (!recordingRef.current) return;
+      const view = new Int16Array(buffer.data);
+      let peak = 0;
+      let sum = 0;
+      // Padded tail is zeros, so peak/RMS over the buffer is still a
+      // usable level signal (never overstates the voice).
+      for (let i = 0; i < view.length; i++) {
+        const v = view[i] / 32768;
+        const a = Math.abs(v);
+        if (a > peak) peak = a;
+        sum += v * v;
+      }
+      const rms = view.length ? Math.sqrt(sum / view.length) : 0;
+      setLevel(peak);
+      const bufferMs = (view.length / Math.max(buffer.sampleRate, 1)) * 1000;
+      recordedMsRef.current += bufferMs;
+      if (rms > 0.015 || peak > 0.08) {
+        speechSeenRef.current = true;
+        silenceMsRef.current = 0;
+      } else if (speechSeenRef.current) {
+        silenceMsRef.current += bufferMs;
+        // ~1.2s of silence after speech: stop by itself.
+        if (silenceMsRef.current > 1200 && recordedMsRef.current > 800) {
+          recordingRef.current = false;
+          stopRef.current();
+        }
+      }
     },
   });
 
@@ -84,6 +118,8 @@ export default function SoundsScreen() {
 
   const stopAndScore = useCallback(async () => {
     if (timer.current) clearTimeout(timer.current);
+    recordingRef.current = false;
+    setLevel(0);
     setPhase('scoring');
     try {
       const meta = await stream.stopFileRecordingAsync();
@@ -96,7 +132,15 @@ export default function SoundsScreen() {
       setAudioDiag(diag);
       await markStep(diag);
       if (audio.seconds < 0.3) throw new Error('short');
-      const { logProbs, frames, vocabSize } = await recognize(audio.samples, audio.sampleRate, setStepText);
+      const { logProbs, frames, vocabSize, quality, trimmedSeconds } = await recognize(
+        audio.samples,
+        audio.sampleRate,
+        setStepText,
+      );
+      setAudioDiag(
+        `${diag} · trimmed ${trimmedSeconds.toFixed(1)}s · ` +
+          `SNR ${quality.snrDb.toFixed(0)} dB · audio ${quality.verdict}`,
+      );
       await markStep('Scoring sounds…');
       setStepText('Scoring sounds…');
       const scored = scoreWord(word, logProbs, frames, vocabSize);
@@ -110,7 +154,12 @@ export default function SoundsScreen() {
     } catch (e) {
       try { stream.stop(); } catch { /* ignore */ }
       const detail = e instanceof Error ? e.message : String(e);
-      setError(`I couldn't analyze that. Try again. (${detail})`);
+      // Quality verdicts are tutor speech, shown as-is; other errors keep detail.
+      setError(
+        /^(I could barely|That was too loud|The room is)/.test(detail)
+          ? detail
+          : `I couldn't analyze that. Try again. (${detail})`,
+      );
     } finally {
       setStepText('');
       setPhase('ready');
@@ -125,16 +174,31 @@ export default function SoundsScreen() {
       setError('I need the microphone to hear you.');
       return;
     }
-    await setAudioModeAsync({ allowsRecording: true, playsInSilentMode: true });
+    // doNotMix: exclusive audio focus while recording, other apps pause
+    // instead of leaking into the capture.
+    await setAudioModeAsync({
+      allowsRecording: true,
+      playsInSilentMode: true,
+      interruptionMode: 'doNotMix',
+    });
     bufferCount.current = 0;
     bufferBytes.current = 0;
+    speechSeenRef.current = false;
+    silenceMsRef.current = 0;
+    recordedMsRef.current = 0;
+    setLevel(0);
     setAudioDiag('');
     await stream.start();
     fileUriRef.current = recordingUri();
     await stream.startFileRecordingAsync({ uri: fileUriRef.current, format: 'wav' });
+    recordingRef.current = true;
     setPhase('recording');
     timer.current = setTimeout(() => void stopAndScore(), 6000);
   }, [stream, stopAndScore]);
+
+  useEffect(() => {
+    stopRef.current = () => void stopAndScore();
+  }, [stopAndScore]);
 
   const nextWord = useCallback(() => {
     // Half focused practice words, half any of the 125,881 dictionary words:
@@ -293,12 +357,38 @@ export default function SoundsScreen() {
             </Pressable>
             <Text style={styles.micLabel}>
               {phase === 'recording'
-                ? 'Listening… tap when you finish'
+                ? 'Listening… I stop by myself when you finish'
                 : phase === 'scoring'
                   ? stepText || 'Analyzing your sounds…'
                   : result
                     ? "Try again. Let's try again."
                     : `Tap and say: “${word.text}”`}
+            </Text>
+            {phase === 'recording' && (
+              <>
+                <View style={styles.levelTrack}>
+                  <View
+                    style={[
+                      styles.levelFill,
+                      {
+                        width: `${Math.min(100, Math.round(level * 100))}%`,
+                        backgroundColor:
+                          level > 0.92 ? '#ff5d8f' : level > 0.08 ? '#43ffa1' : '#ffd166',
+                      },
+                    ]}
+                  />
+                </View>
+                <Text style={[styles.small, styles.center]}>
+                  {level > 0.92
+                    ? 'Too loud — a little farther'
+                    : level > 0.08
+                      ? 'Good level'
+                      : 'Too quiet — speak close to the phone'}
+                </Text>
+              </>
+            )}
+            <Text style={[styles.small, styles.center]}>
+              Speak close to the phone, in a quiet room.
             </Text>
           </View>
           <Pressable style={styles.primary} onPress={nextWord}>
@@ -372,6 +462,11 @@ const styles = StyleSheet.create({
   },
   barFill: { height: '100%', borderRadius: 6 },
   barScore: { width: 36, color: '#b9c9dc', fontSize: 15, fontWeight: '800', textAlign: 'right' },
+  levelTrack: {
+    width: 220, height: 12, borderRadius: 6, backgroundColor: '#16263d',
+    overflow: 'hidden', marginTop: 14, marginBottom: 8,
+  },
+  levelFill: { height: '100%', borderRadius: 6 },
   progressTrack: { height: 10, borderRadius: 5, backgroundColor: '#16263d', overflow: 'hidden', marginBottom: 14 },
   progressFill: { height: '100%', backgroundColor: '#43ffa1' },
 });

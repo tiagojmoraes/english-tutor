@@ -24,7 +24,8 @@
       "expo-sqlite",
       "onnxruntime-react-native",
       "./plugins/withOrtRnFix.js",
-      "./plugins/withArm64Only.js"
+      "./plugins/withArm64Only.js",
+      "./plugins/withVoiceCapture.js"
     ],
     "scheme": "englishtutor",
     "slug": "english-tutor",

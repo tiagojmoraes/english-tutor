@@ -11,6 +11,7 @@
 // startup crashed the app on launch before any tab rendered.
 import { computeFbank, resampleTo16k } from './fbank';
 import { clearStep, markStep } from './diag';
+import { AudioQuality, cleanAudio } from './audioQuality';
 
 const MODEL_URL =
   'https://huggingface.co/anyspeech/zipa-small-crctc-500k/resolve/main/model.int8.onnx';
@@ -65,7 +66,14 @@ export async function recognize(
   samples: Float32Array,
   sampleRate: number,
   onStep?: StepCallback,
-): Promise<{ logProbs: Float32Array; frames: number; vocabSize: number }> {
+): Promise<{
+  logProbs: Float32Array;
+  frames: number;
+  vocabSize: number;
+  quality: AudioQuality;
+  trimmedSeconds: number;
+  originalSeconds: number;
+}> {
   const step = async (label: string) => {
     onStep?.(label);
     await markStep(label);
@@ -89,22 +97,22 @@ export async function recognize(
     else if (v > 1) mono16k[i] = 1;
     else if (v < -1) mono16k[i] = -1;
   }
-  // Peak-normalize + trim silence: phone mic level varies wildly and
-  // long silence before/after the word poisons CTC alignment (tokens
-  // forced into silent frames score ~0). No CMVN: verified off-device
-  // raw fbank decodes as well as CMVN and is amplitude-invariant.
-  let peak = 0;
-  for (let i = 0; i < mono16k.length; i++) peak = Math.max(peak, Math.abs(mono16k[i]));
-  if (peak < 0.002) throw new Error("I didn't hear you — try again, a little closer");
-  const gain = 0.9 / peak;
-  for (let i = 0; i < mono16k.length; i++) mono16k[i] *= gain;
-  const thresh = 0.03;
-  let first = 0;
-  let last = mono16k.length - 1;
-  while (first < last && Math.abs(mono16k[first]) < thresh) first++;
-  while (last > first && Math.abs(mono16k[last]) < thresh) last--;
-  const pad = 1600; // 100ms context each side
-  mono16k = mono16k.slice(Math.max(0, first - pad), Math.min(mono16k.length, last + pad));
+  // Audio quality pipeline (Tiago: "it's the sound entering"): high-pass,
+  // VAD trim, spectral subtraction from the silence noise profile, gate,
+  // peak normalize, quality verdict. Bad audio is refused with a tutor
+  // message instead of grading garbage. No CMVN (verified unnecessary).
+  const cleaned = cleanAudio(mono16k);
+  const { quality } = cleaned;
+  if (quality.bad) {
+    const why =
+      quality.verdict === 'too quiet'
+        ? "I could barely hear you. Speak close to the phone, in a quiet room, and try again."
+        : quality.verdict === 'clipping'
+          ? 'That was too loud and distorted. A little farther from the phone, and try again.'
+          : "The room is too noisy for me to hear you well. A quieter place, close to the phone, and try again.";
+    throw new Error(why);
+  }
+  mono16k = cleaned.samples;
   const fbank = computeFbank(mono16k);
   const frames = Math.min(fbank.frames, MAX_FRAMES);
   const features = fbank.features.slice(0, frames * 80);
@@ -144,7 +152,14 @@ export async function recognize(
   if (boundedFrames < 1) throw new Error('Engine returned no frames');
   const logProbs = new Float32Array(data.subarray(0, boundedFrames * vocabSize));
   await clearStep();
-  return { logProbs, frames: boundedFrames, vocabSize };
+  return {
+    logProbs,
+    frames: boundedFrames,
+    vocabSize,
+    quality,
+    trimmedSeconds: cleaned.trimmedSeconds,
+    originalSeconds: cleaned.originalSeconds,
+  };
 }
 
 // Diagnostic: create the ORT session and run inference on 1s of silence,
