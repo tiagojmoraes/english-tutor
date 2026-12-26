@@ -4,7 +4,11 @@
       "package": "com.tiagojmoraes.englishtutor",
       "permissions": [
         "android.permission.RECORD_AUDIO"
-      ]
+      ],
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/adaptive-icon.png",
+        "backgroundColor": "#070b16"
+      }
     },
     "name": "English Tutor",
     "orientation": "portrait",
@@ -44,6 +48,7 @@
         "expo-channel-name": "main"
       }
     },
-    "ios": {}
+    "ios": {},
+    "icon": "./assets/icon.png"
   }
 }
