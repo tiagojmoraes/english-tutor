@@ -7,6 +7,7 @@ import { clearStep, markStep, readLastStep } from './diag';
 import { ScoreResult, scoreWord } from './score';
 import { saveAttempt } from './db';
 import { readCapturedWav, recordingUri } from './audioCapture';
+import { playPronunciation } from './pronounce';
 
 type Phase = 'checking' | 'needModel' | 'downloading' | 'ready' | 'recording' | 'scoring';
 
@@ -30,6 +31,7 @@ export default function SoundsScreen() {
   const rateRef = useRef(16000);
   const fileUriRef = useRef('');
   const [audioDiag, setAudioDiag] = useState('');
+  const [listenMsg, setListenMsg] = useState('');
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const { stream } = useAudioStream({
@@ -140,7 +142,21 @@ export default function SoundsScreen() {
     setWord((w) => (Math.random() < 0.5 ? randomWord(w.text) : randomDictionaryWord(w.text)));
     setResult(null);
     setError('');
+    setListenMsg('');
   }, []);
+
+  const listen = useCallback(
+    async (rate: number) => {
+      setListenMsg(rate < 1 ? 'Loading slow pronunciation…' : 'Loading pronunciation…');
+      try {
+        await playPronunciation(word.text, rate);
+        setListenMsg('');
+      } catch (e) {
+        setListenMsg(e instanceof Error ? e.message : 'No pronunciation available.');
+      }
+    },
+    [word],
+  );
 
   // Grade rendered successfully: clear the crash marker.
   useEffect(() => {
@@ -179,6 +195,16 @@ export default function SoundsScreen() {
           );
         })}
       </Text>
+
+      <View style={styles.listenRow}>
+        <Pressable style={styles.listenBtn} onPress={() => void listen(1)}>
+          <Text style={styles.listenText}>🔊 Listen</Text>
+        </Pressable>
+        <Pressable style={styles.listenBtn} onPress={() => void listen(0.6)}>
+          <Text style={styles.listenText}>🐢 Slow</Text>
+        </Pressable>
+      </View>
+      {!!listenMsg && <Text style={[styles.small, styles.center]}>{listenMsg}</Text>}
 
       {phase === 'checking' && <Text style={[styles.body, styles.center]}>One moment…</Text>}
 
@@ -223,11 +249,24 @@ export default function SoundsScreen() {
                 {Math.round(result.overall * 100)}
                 <Text style={styles.gradeMax}> / 100</Text>
               </Text>
-              <Text style={[styles.small, styles.center]}>
-                {result.units
-                  .map((u) => `${u.unit} ${Math.round(u.score * 100)}`)
-                  .join('   ')}
-              </Text>
+              <View style={styles.bars}>
+                {result.units.map((u, i) => {
+                  const pct = Math.round(u.score * 100);
+                  const barColor =
+                    u.color === 'good' ? '#43ffa1' : u.color === 'mid' ? '#ffd166' : '#ff5d8f';
+                  return (
+                    <View key={i} style={styles.barRow}>
+                      <Text style={[styles.barUnit, { color: barColor }]}>{u.unit}</Text>
+                      <View style={styles.barTrack}>
+                        <View
+                          style={[styles.barFill, { width: `${pct}%`, backgroundColor: barColor }]}
+                        />
+                      </View>
+                      <Text style={styles.barScore}>{pct}</Text>
+                    </View>
+                  );
+                })}
+              </View>
               <Text style={[styles.body, styles.center]}>
                 {weakest.color === 'good'
                   ? 'That sounded clear. Beautiful.'
@@ -318,6 +357,21 @@ const styles = StyleSheet.create({
     borderWidth: 1, borderColor: '#2a4a6b',
   },
   secondaryText: { color: '#7e93ad', fontSize: 15, fontWeight: '800' },
+  listenRow: { flexDirection: 'row', justifyContent: 'center', gap: 12, marginBottom: 18 },
+  listenBtn: {
+    borderRadius: 999, paddingVertical: 10, paddingHorizontal: 22,
+    borderWidth: 1, borderColor: '#31e8ff', backgroundColor: '#0d2233',
+  },
+  listenText: { color: '#31e8ff', fontSize: 16, fontWeight: '800' },
+  bars: { marginBottom: 16, paddingHorizontal: 6 },
+  barRow: { flexDirection: 'row', alignItems: 'center', marginBottom: 7 },
+  barUnit: { width: 34, fontSize: 20, fontWeight: '800', textAlign: 'center' },
+  barTrack: {
+    flex: 1, height: 12, borderRadius: 6, backgroundColor: '#16263d',
+    overflow: 'hidden', marginHorizontal: 10,
+  },
+  barFill: { height: '100%', borderRadius: 6 },
+  barScore: { width: 36, color: '#b9c9dc', fontSize: 15, fontWeight: '800', textAlign: 'right' },
   progressTrack: { height: 10, borderRadius: 5, backgroundColor: '#16263d', overflow: 'hidden', marginBottom: 14 },
   progressFill: { height: '100%', backgroundColor: '#43ffa1' },
 });
