@@ -8,7 +8,8 @@
       "adaptiveIcon": {
         "foregroundImage": "./assets/adaptive-icon.png",
         "backgroundColor": "#0a101c"
-      }
+      },
+      "versionCode": 2
     },
     "name": "English Tutor",
     "orientation": "portrait",
@@ -22,7 +23,8 @@
       ],
       "expo-sqlite",
       "onnxruntime-react-native",
-      "./plugins/withOrtRnFix.js"
+      "./plugins/withOrtRnFix.js",
+      "./plugins/withArm64Only.js"
     ],
     "scheme": "englishtutor",
     "slug": "english-tutor",

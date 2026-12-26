@@ -84,8 +84,9 @@ import { DICT } from './dictData';
 
 let allWords: Word[] | null = null;
 
+export const DICTIONARY_SIZE = 125881;
 export function dictionarySize(): number {
-  return DICT.split('\n').length - 2;
+  return DICTIONARY_SIZE;
 }
 
 export function randomDictionaryWord(except?: string): Word {

@@ -1,5 +1,4 @@
 import { useEffect, useState } from 'react';
-import SoundsScreen from '../src/SoundsScreen';
 import { loadPlacement, savePlacement } from '../src/db';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
@@ -55,6 +54,18 @@ function levelFromScore(score: number) {
   if (score <= 6) return { level: 'B1', ielts: '4.5–5.0', next: 'grammar patterns in real use' };
   if (score <= 9) return { level: 'B2', ielts: '5.5–6.5', next: 'sound links and precise grammar' };
   return { level: 'C1', ielts: '7.0–8.0', next: 'register: natural voice, formal exam' };
+}
+
+
+// Sounds pulls native audio/ORT modules; require it only when the tab opens
+// so a native failure there can never crash app launch.
+function LazySounds() {
+  try {
+    const SoundsScreen = require('../src/SoundsScreen').default;
+    return <SoundsScreen />;
+  } catch {
+    return <Text style={styles.body}>Sounds is unavailable right now. Try again in a moment.</Text>;
+  }
 }
 
 export default function Home() {
@@ -203,7 +214,7 @@ export default function Home() {
           </>
         )}
 
-        {stage === 'app' && screen === 'sounds' && <SoundsScreen />}
+        {stage === 'app' && screen === 'sounds' && <LazySounds />}
 
         {stage === 'app' && screen === 'path' && (
           <>
