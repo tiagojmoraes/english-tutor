@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { requestRecordingPermissionsAsync, setAudioModeAsync, useAudioStream } from 'expo-audio';
-import { WORDS, Word } from './words';
+import { WORDS, Word, dictionarySize, randomDictionaryWord } from './words';
 import { downloadModel, modelReady, recognize } from './model';
 import { ScoreResult, scoreWord } from './score';
 import { saveAttempt } from './db';
@@ -92,7 +92,9 @@ export default function SoundsScreen() {
   }, [stream, stopAndScore]);
 
   const nextWord = useCallback(() => {
-    setWord((w) => randomWord(w.text));
+    // Half focused practice words, half any of the 125,881 dictionary words:
+    // the app must recognize far beyond a small list.
+    setWord((w) => (Math.random() < 0.5 ? randomWord(w.text) : randomDictionaryWord(w.text)));
     setResult(null);
     setError('');
   }, []);
@@ -101,7 +103,9 @@ export default function SoundsScreen() {
 
   return (
     <View>
-      <Text style={styles.kicker}>Sound by sound · {word.focus}</Text>
+      <Text style={styles.kicker}>
+        Sound by sound · {word.focus} · {dictionarySize().toLocaleString('en-US')} words
+      </Text>
       <Text style={[styles.title, styles.center]}>{word.text}</Text>
       <Text style={styles.ipa}>
         {word.units.map((unit, i) => {

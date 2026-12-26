@@ -78,6 +78,30 @@ export const WORDS: Word[] = RAW.filter(([text], i) => RAW.findIndex(([t]) => t 
   ([text, ipa, focus]) => ({ text, units: ipa.split(' '), focus }),
 );
 
+// Full dictionary: 125,881 words from the CMU Pronouncing Dictionary,
+// converted to IPA units (src/dictData.ts). Parsed once, lazily.
+import { DICT } from './dictData';
+
+let allWords: Word[] | null = null;
+
+export function dictionarySize(): number {
+  return DICT.split('\n').length - 2;
+}
+
+export function randomDictionaryWord(except?: string): Word {
+  if (!allWords) {
+    allWords = DICT.trim()
+      .split('\n')
+      .map((line) => {
+        const [text, ...units] = line.split(' ');
+        return { text, units, focus: 'dictionary' };
+      });
+  }
+  let w = allWords[Math.floor(Math.random() * allWords.length)];
+  while (w.text === except) w = allWords[Math.floor(Math.random() * allWords.length)];
+  return w;
+}
+
 // ZIPA vocab (anyspeech/zipa-small-crctc-500k tokens.txt), id = index.
 export const VOCAB: string[] = [
   '<blk>', '<sos/eos>', '<unk>', '▁', 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l',
