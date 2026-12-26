@@ -79,27 +79,45 @@ export const WORDS: Word[] = RAW.filter(([text], i) => RAW.findIndex(([t]) => t 
 );
 
 // Full dictionary: 125,881 words from the CMU Pronouncing Dictionary,
-// converted to IPA units (src/dictData.ts). Parsed once, lazily.
+// converted to IPA units (src/dictData.ts). Never parse it into 125k
+// objects (freeze/OOM risk on phone): precompute line-start offsets once
+// as a flat Int32Array and parse only the chosen line.
 import { DICT } from './dictData';
 
-let allWords: Word[] | null = null;
+let lineOffsets: Int32Array | null = null;
 
 export const DICTIONARY_SIZE = 125881;
 export function dictionarySize(): number {
   return DICTIONARY_SIZE;
 }
 
-export function randomDictionaryWord(except?: string): Word {
-  if (!allWords) {
-    allWords = DICT.trim()
-      .split('\n')
-      .map((line) => {
-        const [text, ...units] = line.split(' ');
-        return { text, units, focus: 'dictionary' };
-      });
+function getLineOffsets(): Int32Array {
+  if (lineOffsets) return lineOffsets;
+  const offsets: number[] = [];
+  let start = 0;
+  for (let i = 0; i <= DICT.length; i++) {
+    if (i === DICT.length || DICT.charCodeAt(i) === 10) {
+      if (i > start) offsets.push(start);
+      start = i + 1;
+    }
   }
-  let w = allWords[Math.floor(Math.random() * allWords.length)];
-  while (w.text === except) w = allWords[Math.floor(Math.random() * allWords.length)];
+  lineOffsets = Int32Array.from(offsets);
+  return lineOffsets;
+}
+
+function dictionaryWordAt(index: number): Word {
+  const offsets = getLineOffsets();
+  const start = offsets[index];
+  let end = DICT.indexOf('\n', start);
+  if (end === -1) end = DICT.length;
+  const [text, ...units] = DICT.slice(start, end).split(' ');
+  return { text, units, focus: 'dictionary' };
+}
+
+export function randomDictionaryWord(except?: string): Word {
+  const count = getLineOffsets().length;
+  let w = dictionaryWordAt(Math.floor(Math.random() * count));
+  while (w.text === except) w = dictionaryWordAt(Math.floor(Math.random() * count));
   return w;
 }
 

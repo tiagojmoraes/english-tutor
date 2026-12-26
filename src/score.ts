@@ -36,10 +36,20 @@ export function greedyDecode(logProbs: Float32Array, frames: number, vocabSize: 
 
 export function scoreWord(
   word: Word,
-  logProbs: Float32Array,
-  frames: number,
+  logProbsIn: Float32Array,
+  framesIn: number,
   vocabSize: number,
 ): ScoreResult {
+  // Hard bounds: Viterbi allocates per frame; a bogus frame count must
+  // never hang/OOM the return path. One word is at most ~20s of frames.
+  if (!word.units.length) throw new Error('Word has no sounds');
+  if (!Number.isFinite(vocabSize) || vocabSize <= 0) throw new Error('Bad vocab size');
+  const frames = Math.max(
+    0,
+    Math.min(framesIn, Math.floor(logProbsIn.length / vocabSize), 2000),
+  );
+  if (frames < 1) throw new Error('No audio frames to score');
+  const logProbs = logProbsIn;
   // Token sequence with unit index per token.
   const tokens: number[] = [];
   const tokenUnit: number[] = [];

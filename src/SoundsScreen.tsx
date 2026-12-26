@@ -3,7 +3,7 @@ import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { requestRecordingPermissionsAsync, setAudioModeAsync, useAudioStream } from 'expo-audio';
 import { WORDS, Word, dictionarySize, randomDictionaryWord } from './words';
 import { downloadModel, modelReady, recognize, testEngine } from './model';
-import { readLastStep } from './diag';
+import { clearStep, markStep, readLastStep } from './diag';
 import { ScoreResult, scoreWord } from './score';
 import { saveAttempt } from './db';
 
@@ -25,6 +25,7 @@ export default function SoundsScreen() {
   const [lastStep, setLastStep] = useState('');
   const [testResult, setTestResult] = useState('');
   const chunks = useRef<Float32Array[]>([]);
+  const chunksTotal = useRef(0);
   const rateRef = useRef(16000);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -34,9 +35,12 @@ export default function SoundsScreen() {
     encoding: 'float32',
     onBuffer: (buffer) => {
       rateRef.current = buffer.sampleRate;
-      const total = chunks.current.reduce((a, c) => a + c.length, 0);
-      if (total < buffer.sampleRate * 7) {
-        chunks.current.push(new Float32Array(buffer.data.slice(0)));
+      // Hard cap ~8s at any plausible rate; never accumulate unbounded.
+      const cap = Math.min(buffer.sampleRate * 8, 1600000);
+      if (chunksTotal.current < cap) {
+        const chunk = new Float32Array(buffer.data.slice(0));
+        chunks.current.push(chunk);
+        chunksTotal.current += chunk.length;
       }
     },
   });
@@ -88,11 +92,20 @@ export default function SoundsScreen() {
         offset += c.length;
       }
       chunks.current = [];
+      chunksTotal.current = 0;
       if (total < rateRef.current * 0.3) throw new Error('short');
       const { logProbs, frames, vocabSize } = await recognize(samples, rateRef.current, setStepText);
+      await markStep('Scoring sounds…');
+      setStepText('Scoring sounds…');
       const scored = scoreWord(word, logProbs, frames, vocabSize);
+      if (!scored.units.length) throw new Error('No sounds scored');
+      await markStep('Showing grade…');
+      setStepText('Showing grade…');
       setResult(scored);
-      saveAttempt(word.text, word.focus, scored.overall, scored.heard, JSON.stringify(scored.units));
+      // Storage after the grade is on screen, never blocking the return.
+      setTimeout(() => {
+        saveAttempt(word.text, word.focus, scored.overall, scored.heard, JSON.stringify(scored.units));
+      }, 300);
     } catch (e) {
       const detail = e instanceof Error ? e.message : String(e);
       setError(`I couldn't analyze that. Try again. (${detail})`);
@@ -112,6 +125,7 @@ export default function SoundsScreen() {
     }
     await setAudioModeAsync({ allowsRecording: true, playsInSilentMode: true });
     chunks.current = [];
+    chunksTotal.current = 0;
     await stream.start();
     setPhase('recording');
     timer.current = setTimeout(() => void stopAndScore(), 6000);
@@ -125,7 +139,15 @@ export default function SoundsScreen() {
     setError('');
   }, []);
 
-  const weakest = result?.units.reduce((a, u) => (u.score < a.score ? u : a), result.units[0]);
+  // Grade rendered successfully: clear the crash marker.
+  useEffect(() => {
+    if (result) void clearStep();
+  }, [result]);
+
+  const weakest =
+    result && result.units.length
+      ? result.units.reduce((a, u) => (u.score < a.score ? u : a), result.units[0])
+      : undefined;
 
   return (
     <View>
@@ -182,6 +204,11 @@ export default function SoundsScreen() {
 
       {(phase === 'ready' || phase === 'recording' || phase === 'scoring') && (
         <>
+          {result && !result.units.length && (
+            <Text style={[styles.error, styles.center]}>
+              I couldn't score that. Try again, a little closer.
+            </Text>
+          )}
           {result && weakest && (
             <>
               <Text style={[styles.grade, styles.center]}>

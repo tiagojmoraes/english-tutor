@@ -68,11 +68,24 @@ export async function recognize(
   if (!Number.isFinite(sampleRate) || sampleRate < 4000 || sampleRate > 192000) {
     throw new Error(`Bad sample rate: ${sampleRate}`);
   }
-  // Cap at 8 seconds: one word never needs more, and it bounds memory.
+  // Hard caps, whatever the mic reports: max 8s of audio. A misreported
+  // sample rate must never explode fbank frames / memory / Viterbi.
+  const MAX_SAMPLES_16K = 128000; // 8s at 16 kHz
+  const MAX_FRAMES = 800; // 8s at 10ms shift
   const capped = samples.length > sampleRate * 8 ? samples.slice(0, sampleRate * 8) : samples;
   await step('Preparing audio…');
-  const mono16k = resampleTo16k(capped, sampleRate);
-  const { frames, features } = computeFbank(mono16k);
+  let mono16k = resampleTo16k(capped, sampleRate);
+  if (mono16k.length > MAX_SAMPLES_16K) mono16k = mono16k.slice(0, MAX_SAMPLES_16K);
+  // Sanitize: garbage/NaN samples (wrong encoding) must not poison fbank.
+  for (let i = 0; i < mono16k.length; i++) {
+    const v = mono16k[i];
+    if (!Number.isFinite(v)) mono16k[i] = 0;
+    else if (v > 1) mono16k[i] = 1;
+    else if (v < -1) mono16k[i] = -1;
+  }
+  const fbank = computeFbank(mono16k);
+  const frames = Math.min(fbank.frames, MAX_FRAMES);
+  const features = fbank.features.slice(0, frames * 80);
   if (frames < 5) throw new Error('Too short, try again');
   for (let i = 0; i < features.length; i++) {
     if (!Number.isFinite(features[i])) features[i] = 0;
@@ -91,8 +104,25 @@ export async function recognize(
   const outFrames = lenData ? Number(lenData[0]) : logProbsTensor.dims[1];
   const data = logProbsTensor.data as Float32Array;
   const vocabSize = logProbsTensor.dims[2];
+  if (!Number.isFinite(vocabSize) || vocabSize <= 0 || vocabSize > 1024) {
+    throw new Error(`Bad vocab size: ${vocabSize}`);
+  }
+  // Bound frames by every source of truth, and COPY the data out of the
+  // ORT tensor: its buffer is native-backed and may be freed after run()
+  // returns; scoring reading freed memory = white screen on return.
+  const boundedFrames = Math.max(
+    0,
+    Math.min(
+      Number.isFinite(outFrames) ? outFrames : 0,
+      logProbsTensor.dims[1] ?? 0,
+      Math.floor(data.length / vocabSize),
+      2000,
+    ),
+  );
+  if (boundedFrames < 1) throw new Error('Engine returned no frames');
+  const logProbs = new Float32Array(data.subarray(0, boundedFrames * vocabSize));
   await clearStep();
-  return { logProbs: data, frames: Math.min(outFrames, logProbsTensor.dims[1]), vocabSize };
+  return { logProbs, frames: boundedFrames, vocabSize };
 }
 
 // Diagnostic: create the ORT session and run inference on 1s of silence,
