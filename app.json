@@ -17,7 +17,8 @@
         }
       ],
       "expo-sqlite",
-      "onnxruntime-react-native"
+      "onnxruntime-react-native",
+      "./plugins/withOrtRnFix.js"
     ],
     "scheme": "englishtutor",
     "slug": "english-tutor",
