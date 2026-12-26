@@ -6,6 +6,7 @@ import { downloadModel, modelReady, recognize, testEngine } from './model';
 import { clearStep, markStep, readLastStep } from './diag';
 import { ScoreResult, scoreWord } from './score';
 import { saveAttempt } from './db';
+import { readCapturedWav, recordingUri } from './audioCapture';
 
 type Phase = 'checking' | 'needModel' | 'downloading' | 'ready' | 'recording' | 'scoring';
 
@@ -24,24 +25,24 @@ export default function SoundsScreen() {
   const [stepText, setStepText] = useState('');
   const [lastStep, setLastStep] = useState('');
   const [testResult, setTestResult] = useState('');
-  const chunks = useRef<Float32Array[]>([]);
-  const chunksTotal = useRef(0);
+  const bufferCount = useRef(0);
+  const bufferBytes = useRef(0);
   const rateRef = useRef(16000);
+  const fileUriRef = useRef('');
+  const [audioDiag, setAudioDiag] = useState('');
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const { stream } = useAudioStream({
     sampleRate: 16000,
     channels: 1,
-    encoding: 'float32',
+    // int16 + WAV file capture: onBuffer ArrayBuffers may arrive padded
+    // to the native 100ms read capacity (time-stretched speech, grade 0).
+    // Buffers are only counted for diagnostics; samples come from the file.
+    encoding: 'int16',
     onBuffer: (buffer) => {
       rateRef.current = buffer.sampleRate;
-      // Hard cap ~8s at any plausible rate; never accumulate unbounded.
-      const cap = Math.min(buffer.sampleRate * 8, 1600000);
-      if (chunksTotal.current < cap) {
-        const chunk = new Float32Array(buffer.data.slice(0));
-        chunks.current.push(chunk);
-        chunksTotal.current += chunk.length;
-      }
+      bufferCount.current += 1;
+      bufferBytes.current += buffer.data.byteLength;
     },
   });
 
@@ -82,19 +83,18 @@ export default function SoundsScreen() {
   const stopAndScore = useCallback(async () => {
     if (timer.current) clearTimeout(timer.current);
     setPhase('scoring');
-    try { await stream.stop(); } catch { /* already stopped */ }
     try {
-      const total = chunks.current.reduce((a, c) => a + c.length, 0);
-      const samples = new Float32Array(total);
-      let offset = 0;
-      for (const c of chunks.current) {
-        samples.set(c, offset);
-        offset += c.length;
-      }
-      chunks.current = [];
-      chunksTotal.current = 0;
-      if (total < rateRef.current * 0.3) throw new Error('short');
-      const { logProbs, frames, vocabSize } = await recognize(samples, rateRef.current, setStepText);
+      const meta = await stream.stopFileRecordingAsync();
+      try { stream.stop(); } catch { /* already stopped */ }
+      const audio = await readCapturedWav(meta.uri);
+      const diag =
+        `audio: ${audio.sampleRate} Hz · ${audio.seconds.toFixed(1)}s · ` +
+        `${audio.samples.length} samples · peak ${audio.peak.toFixed(2)} · ` +
+        `${audio.encoding} · buffers ${bufferCount.current} (${bufferBytes.current} B)`;
+      setAudioDiag(diag);
+      await markStep(diag);
+      if (audio.seconds < 0.3) throw new Error('short');
+      const { logProbs, frames, vocabSize } = await recognize(audio.samples, audio.sampleRate, setStepText);
       await markStep('Scoring sounds…');
       setStepText('Scoring sounds…');
       const scored = scoreWord(word, logProbs, frames, vocabSize);
@@ -102,11 +102,11 @@ export default function SoundsScreen() {
       await markStep('Showing grade…');
       setStepText('Showing grade…');
       setResult(scored);
-      // Storage after the grade is on screen, never blocking the return.
       setTimeout(() => {
         saveAttempt(word.text, word.focus, scored.overall, scored.heard, JSON.stringify(scored.units));
       }, 300);
     } catch (e) {
+      try { stream.stop(); } catch { /* ignore */ }
       const detail = e instanceof Error ? e.message : String(e);
       setError(`I couldn't analyze that. Try again. (${detail})`);
     } finally {
@@ -124,9 +124,12 @@ export default function SoundsScreen() {
       return;
     }
     await setAudioModeAsync({ allowsRecording: true, playsInSilentMode: true });
-    chunks.current = [];
-    chunksTotal.current = 0;
+    bufferCount.current = 0;
+    bufferBytes.current = 0;
+    setAudioDiag('');
     await stream.start();
+    fileUriRef.current = recordingUri();
+    await stream.startFileRecordingAsync({ uri: fileUriRef.current, format: 'wav' });
     setPhase('recording');
     timer.current = setTimeout(() => void stopAndScore(), 6000);
   }, [stream, stopAndScore]);
@@ -269,6 +272,7 @@ export default function SoundsScreen() {
             <Text style={styles.secondaryText}>Test engine</Text>
           </Pressable>
           {!!testResult && <Text style={[styles.small, styles.center]}>{testResult}</Text>}
+          {!!audioDiag && <Text style={[styles.small, styles.center]}>{audioDiag}</Text>}
         </>
       )}
 
