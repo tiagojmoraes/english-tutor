@@ -15,6 +15,7 @@ import {
   encodeWavBase64,
   prepareAnalysis,
   prepareProof,
+  prepareSession,
   saveAnalysis,
   saveProof,
   sharePreparedExport,
@@ -47,6 +48,15 @@ export default function SoundsScreen() {
   const [exportMsg, setExportMsg] = useState('');
   const [hasExport, setHasExport] = useState(false);
   const lastReport = useRef<AnalysisReport | null>(null);
+  // Session bundle: every analysis of this sitting, last 20, so
+  // several words share in ONE file instead of one share per word
+  // (repeated same-file deliveries, Tiago 2026-12-27).
+  const sessionReports = useRef<AnalysisReport[]>([]);
+  const [sessionCount, setSessionCount] = useState(0);
+  const collectSession = (report: AnalysisReport) => {
+    sessionReports.current = [...sessionReports.current, report].slice(-20);
+    setSessionCount(sessionReports.current.length);
+  };
   // Proof test: fixed corpus spoken in sequence, exported as one bundle.
   const [proofIndex, setProofIndex] = useState<number | null>(null);
   const [proofDone, setProofDone] = useState(false);
@@ -258,6 +268,7 @@ export default function SoundsScreen() {
       };
       setHasExport(true);
       setExportMsg('');
+      if (lastReport.current) collectSession(lastReport.current);
       if (proofIndexRef.current !== null && lastReport.current) {
         proofReports.current[proofIndexRef.current] = lastReport.current;
       }
@@ -314,6 +325,7 @@ export default function SoundsScreen() {
         };
         setHasExport(true);
         setExportMsg('');
+        if (lastReport.current) collectSession(lastReport.current);
         }
       // Quality verdicts are tutor speech, shown as-is; other errors keep detail.
       setError(
@@ -491,6 +503,28 @@ export default function SoundsScreen() {
         `English Tutor analysis: ${report.word}`,
       );
       setExportMsg(`Sent file: ${prepared.filename}`);
+    } catch (e) {
+      setExportMsg(e instanceof Error ? e.message : String(e));
+    }
+  }, []);
+
+  const sendSession = useCallback(async () => {
+    const results = sessionReports.current;
+    if (!results.length) return;
+    setExportMsg('Preparing session file…');
+    try {
+      const prepared = await prepareSession({
+        format: 'english-tutor-session',
+        formatVersion: 1,
+        exportedAt: new Date().toISOString(),
+        appVersion: appVersion(),
+        wordCount: results.length,
+        results,
+      });
+      await sharePreparedExport(prepared, 'English Tutor session');
+      setExportMsg(
+        `Sent file: ${prepared.filename}\n${results.length} words included: ${results.map((r) => r.word).join(', ')}`,
+      );
     } catch (e) {
       setExportMsg(e instanceof Error ? e.message : String(e));
     }
@@ -757,6 +791,17 @@ export default function SoundsScreen() {
               >
                 <Text style={styles.secondaryText}>⬇️ Save analysis to Downloads</Text>
               </Pressable>
+              {sessionCount > 1 && (
+                <Pressable
+                  style={styles.exportBtn}
+                  disabled={phase === 'scoring'}
+                  onPress={() => void sendSession()}
+                >
+                  <Text style={styles.exportText}>
+                    📤 Send session file ({sessionCount} words)
+                  </Text>
+                </Pressable>
+              )}
             </>
           )}
           {!!exportMsg && (

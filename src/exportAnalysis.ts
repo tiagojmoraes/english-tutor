@@ -159,6 +159,18 @@ export type ProofBundle = {
   results: AnalysisReport[];
 };
 
+// Session bundle: last N analyses of this sitting in ONE file, so
+// several words travel in a single share (Tiago, 2026-12-27: sharing
+// one by one kept delivering the same file).
+export type SessionBundle = {
+  format: 'english-tutor-session';
+  formatVersion: 1;
+  exportedAt: string;
+  appVersion: string;
+  wordCount: number;
+  results: AnalysisReport[];
+};
+
 export type SavedExport = {
   filename: string;
   documentUri: string;
@@ -170,14 +182,42 @@ export type SavedExport = {
 
 const EXPORT_DIRECTORY_FILE = 'export-directory-uri.txt';
 
+// Unique per export, NEVER minute resolution: same word exported
+// twice in one minute used to produce the identical filename and
+// document URI, overwriting the previous file — sharing then kept
+// delivering the same analysis (Tiago's repeated sit file,
+// 2026-12-27). Seconds + a monotonic counter + random suffix make
+// every export a distinct file, and a fresh exportId inside the
+// payload makes even re-sharing the same report hash differently.
+let exportCounter = 0;
+
+export function uniqueExportSuffix(): string {
+  exportCounter += 1;
+  const random = Math.floor(Math.random() * 0xffffff)
+    .toString(16)
+    .padStart(6, '0');
+  return `${String(exportCounter).padStart(3, '0')}${random}`;
+}
+
 function exportStamp(exportedAt: string): string {
   const date = new Date(exportedAt);
   const valid = Number.isNaN(date.getTime()) ? new Date() : date;
   const pad = (value: number) => String(value).padStart(2, '0');
   return (
     `${valid.getFullYear()}${pad(valid.getMonth() + 1)}${pad(valid.getDate())}` +
-    `-${pad(valid.getHours())}${pad(valid.getMinutes())}`
+    `-${pad(valid.getHours())}${pad(valid.getMinutes())}${pad(valid.getSeconds())}` +
+    `-${uniqueExportSuffix()}`
   );
+}
+
+// Stamp a fresh exportId/exportedAt on a copy at share/save time so
+// content hash differs per export even for the same report.
+function withExportId<T extends { exportedAt: string }>(payload: T): T & { exportId: string } {
+  return {
+    ...payload,
+    exportedAt: new Date().toISOString(),
+    exportId: uniqueExportSuffix(),
+  };
 }
 
 function exportDirectoryPath(): string {
@@ -353,6 +393,10 @@ function proofFilename(bundle: ProofBundle): string {
   return `english-tutor-proof-${exportStamp(bundle.exportedAt)}.json`;
 }
 
+function sessionFilename(bundle: SessionBundle): string {
+  return `english-tutor-session-${bundle.wordCount}words-${exportStamp(bundle.exportedAt)}.json`;
+}
+
 function analysisFilename(report: AnalysisReport): string {
   const safeWord = report.word.toLowerCase().replace(/[^a-z0-9]+/g, '-');
   return `english-tutor-analysis-${safeWord}-${exportStamp(report.exportedAt)}.json`;
@@ -375,21 +419,35 @@ async function prepareJson(
 }
 
 export async function prepareProof(bundle: ProofBundle): Promise<SavedExport> {
-  return prepareJson(proofFilename(bundle), bundle);
+  const stamped = withExportId(bundle);
+  return prepareJson(proofFilename(stamped), stamped);
+}
+
+export async function prepareSession(bundle: SessionBundle): Promise<SavedExport> {
+  const stamped = withExportId(bundle);
+  return prepareJson(sessionFilename(stamped), stamped);
 }
 
 export async function prepareAnalysis(
   report: AnalysisReport,
 ): Promise<SavedExport> {
-  return prepareJson(analysisFilename(report), report);
+  const stamped = withExportId(report);
+  return prepareJson(analysisFilename(stamped), stamped);
 }
 
 export async function saveProof(bundle: ProofBundle): Promise<SavedExport> {
-  return saveJson(proofFilename(bundle), bundle);
+  const stamped = withExportId(bundle);
+  return saveJson(proofFilename(stamped), stamped);
+}
+
+export async function saveSession(bundle: SessionBundle): Promise<SavedExport> {
+  const stamped = withExportId(bundle);
+  return saveJson(sessionFilename(stamped), stamped);
 }
 
 export async function saveAnalysis(report: AnalysisReport): Promise<SavedExport> {
-  return saveJson(analysisFilename(report), report);
+  const stamped = withExportId(report);
+  return saveJson(analysisFilename(stamped), stamped);
 }
 
 // Primary route: native Android share sheet with the actual JSON file
