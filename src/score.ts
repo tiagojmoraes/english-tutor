@@ -174,6 +174,15 @@ export type ScoreResult = {
     nuclei: number;
     extraNuclei: number;
     neighborSuspect: number; // 0/1 for export
+    // Layered semantic wall (gate v7, 2026-12-27): five sieves vote
+    // against identity; no layer alone convicts. >=7 wrong cap25,
+    // 6 borderline cap35, <=5 passes this sieve (existing wall stays).
+    layerStructure: number;
+    layerSequence: number;
+    layerFrequency: number;
+    layerLanguage: number;
+    layerNeighbor: number;
+    layerTotal: number;
   };
 };
 
@@ -889,6 +898,12 @@ export function scoreWord(
     nuclei: acoustic?.nuclei ?? -1,
     extraNuclei: acoustic?.extraNuclei ?? -1,
     neighborSuspect: 0,
+    layerStructure: 0,
+    layerSequence: 0,
+    layerFrequency: 0,
+    layerLanguage: 0,
+    layerNeighbor: 0,
+    layerTotal: 0,
   };
   // Minimal-pair suspicion (gate v3): a HIGH phoneme grade harvested
   // while the free decode is far from the target (confusability-
@@ -962,6 +977,33 @@ export function scoreWord(
     durationPenalty +
     0.65;
   const identity = 1 / (1 + Math.exp(-z));
+  // Layered wall votes, exactly as prototyped in chat bench
+  // (workspace/proof/bench/layered-wall-chat-test.md): hóspede/woman
+  // and sítio/sit reached 7/8 while 24 correct words stayed <=5.
+  {
+    const VOWELS = new Set(['i','ɪ','e','ɛ','æ','a','ɑ','ɔ','o','ʊ','u','ʌ','ə','ɚ','ɝ','aɪ','aʊ','ɔɪ','eɪ','oʊ']);
+    const extraNuclei = Math.max(0, identityFeatures.extraNuclei);
+    const heardTrim = heard.replace(/[\s▁]+$/g, '');
+    const heardLast = heardTrim.slice(-1);
+    identityFeatures.layerStructure = extraNuclei >= 1 ? 2 : 0;
+    identityFeatures.layerSequence =
+      (identityFeatures.weightedHeardDistance >= 1.0
+        ? 2
+        : identityFeatures.weightedHeardDistance >= 0.8
+          ? 1
+          : 0) + (identity < 0.55 ? 1 : 0);
+    identityFeatures.layerFrequency =
+      spectralDist !== null && spectralDist > 0.55 ? 1 : 0;
+    identityFeatures.layerLanguage =
+      (extraNuclei >= 1 && VOWELS.has(heardLast) && !VOWELS.has(finalUnit) ? 1 : 0) +
+      (heard.includes('ɾ') ? 1 : 0);
+    identityFeatures.layerNeighbor =
+      identityFeatures.deltaNeighborExpandedPerToken <= -0.7 ? 1 : 0;
+    identityFeatures.layerTotal =
+      identityFeatures.layerStructure + identityFeatures.layerSequence +
+      identityFeatures.layerFrequency + identityFeatures.layerLanguage +
+      identityFeatures.layerNeighbor;
+  }
   // Process inversion (Tiago, 2026-12-27): two analyses — whole
   // word first (semantic identity: is this the word that was
   // asked?), phoneme analysis only if identity passes. The verdict
@@ -991,6 +1033,7 @@ export function scoreWord(
   const spectralBorderline =
     spectralDist !== null && spectralDist > 0.59 && identity < 0.8;
   const identityVerdict: IdentityVerdict =
+    identityFeatures.layerTotal >= 7 ||
     identityFeatures.extraSyllableSuspect === 1 ||
     (!spectralStrong &&
       (identity < 0.15 ||
@@ -1004,7 +1047,8 @@ export function scoreWord(
     // -0.49; no correct corpus/native word graded under 61 raw).
         (overallRaw <= 0.58 && identityFeatures.deltaAltPerFrame < -0.35)))
       ? 'wrong'
-      : identity < 0.28 ||
+      : identityFeatures.layerTotal === 6 ||
+          identity < 0.28 ||
           identityFeatures.minimalPairSuspect === 1 ||
           identityFeatures.neighborSuspect === 1 ||
           spectralBorderline

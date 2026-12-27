@@ -23,6 +23,15 @@ export type ThreeAnalyses = {
     identity: number; // 0..1
     heard: string;
     extraSyllableSuspect: boolean;
+    layerVotes: {
+      structure: number;
+      sequence: number;
+      frequency: number;
+      language: number;
+      neighbor: number;
+      total: number;
+      decision: 'pass' | 'borderline' | 'block';
+    };
   };
   wholeWord: {
     spectralDistance: number | null; // DTW vs native reference
@@ -90,6 +99,20 @@ export function buildAnalyses(
       identity: scored.identity,
       heard: scored.heard,
       extraSyllableSuspect: scored.identityFeatures.extraSyllableSuspect === 1,
+      layerVotes: {
+        structure: scored.identityFeatures.layerStructure,
+        sequence: scored.identityFeatures.layerSequence,
+        frequency: scored.identityFeatures.layerFrequency,
+        language: scored.identityFeatures.layerLanguage,
+        neighbor: scored.identityFeatures.layerNeighbor,
+        total: scored.identityFeatures.layerTotal,
+        decision:
+          scored.identityFeatures.layerTotal >= 7
+            ? 'block'
+            : scored.identityFeatures.layerTotal === 6
+              ? 'borderline'
+              : 'pass',
+      },
     },
     wholeWord: {
       spectralDistance,
