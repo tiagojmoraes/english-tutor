@@ -11,12 +11,13 @@ import { playPronunciation } from './pronounce';
 import { resampleTo16k } from './fbank';
 import {
   AnalysisReport,
-  SavedExport,
   appVersion,
   encodeWavBase64,
+  prepareAnalysis,
+  prepareProof,
   saveAnalysis,
   saveProof,
-  shareSavedExport,
+  sharePreparedExport,
 } from './exportAnalysis';
 
 type Phase = 'checking' | 'needModel' | 'downloading' | 'ready' | 'recording' | 'scoring';
@@ -44,12 +45,6 @@ export default function SoundsScreen() {
   const [listenMsg, setListenMsg] = useState('');
   const [exportMsg, setExportMsg] = useState('');
   const [hasExport, setHasExport] = useState(false);
-  const [savedExport, setSavedExport] = useState<{
-    kind: 'proof' | 'analysis';
-    saved: SavedExport;
-    title: string;
-    message: string;
-  } | null>(null);
   const lastReport = useRef<AnalysisReport | null>(null);
   // Proof test: fixed corpus spoken in sequence, exported as one bundle.
   const [proofIndex, setProofIndex] = useState<number | null>(null);
@@ -225,7 +220,6 @@ export default function SoundsScreen() {
       };
       setHasExport(true);
       setExportMsg('');
-      setSavedExport(null);
       if (proofIndexRef.current !== null && lastReport.current) {
         proofReports.current[proofIndexRef.current] = lastReport.current;
       }
@@ -276,8 +270,7 @@ export default function SoundsScreen() {
         };
         setHasExport(true);
         setExportMsg('');
-        setSavedExport(null);
-      }
+        }
       // Quality verdicts are tutor speech, shown as-is; other errors keep detail.
       setError(
         /^(I could barely|That was too loud|The room is)/.test(detail)
@@ -295,7 +288,6 @@ export default function SoundsScreen() {
     setResult(null);
     setHasExport(false);
     setExportMsg('');
-    setSavedExport(null);
     lastReport.current = null;
     const perm = await requestRecordingPermissionsAsync();
     if (!perm.granted) {
@@ -345,7 +337,6 @@ export default function SoundsScreen() {
     setListenMsg('');
     setHasExport(false);
     setExportMsg('');
-    setSavedExport(null);
     lastReport.current = null;
     if (proofIndex !== null) {
       const next = proofIndex + 1;
@@ -372,7 +363,6 @@ export default function SoundsScreen() {
     setListenMsg('');
     setHasExport(false);
     setExportMsg('');
-    setSavedExport(null);
     lastReport.current = null;
   }, []);
 
@@ -383,36 +373,51 @@ export default function SoundsScreen() {
     setError('');
     setHasExport(false);
     setExportMsg('');
-    setSavedExport(null);
     lastReport.current = null;
     setWord(randomWord());
   }, []);
 
-  const exportProof = useCallback(async () => {
+  const proofBundle = useCallback(() => {
     const results = proofReports.current.filter(
       (r): r is AnalysisReport => r !== null,
     );
-    setExportMsg('Saving proof test… If asked, choose Downloads.');
-    try {
-      const saved = await saveProof({
-        format: 'english-tutor-proof',
-        formatVersion: 1,
+    return {
+      results,
+      bundle: {
+        format: 'english-tutor-proof' as const,
+        formatVersion: 1 as const,
         exportedAt: new Date().toISOString(),
         appVersion: appVersion(),
         wordCount: results.length,
         results,
-      });
-      setSavedExport({
-        kind: 'proof',
-        saved,
-        title: 'English Tutor proof test',
-        message: `English Tutor proof test (${results.length} words)`,
-      });
+      },
+    };
+  }, []);
+
+  const sendProof = useCallback(async () => {
+    const { results, bundle } = proofBundle();
+    setExportMsg('Preparing proof test file…');
+    try {
+      const prepared = await prepareProof(bundle);
+      await sharePreparedExport(prepared, 'English Tutor proof test');
+      setExportMsg(
+        `Sent file: ${prepared.filename}\n${results.length} words included.`,
+      );
+    } catch (e) {
+      setExportMsg(e instanceof Error ? e.message : String(e));
+    }
+  }, [proofBundle]);
+
+  const exportProof = useCallback(async () => {
+    const { results, bundle } = proofBundle();
+    setExportMsg('Saving proof test… If asked, choose Downloads.');
+    try {
+      const saved = await saveProof(bundle);
       setExportMsg(`${saved.message}\n${results.length} words included.`);
     } catch (e) {
       setExportMsg(`Export failed: ${e instanceof Error ? e.message : String(e)}`);
     }
-  }, []);
+  }, [proofBundle]);
 
   const listen = useCallback(
     async (rate: number) => {
@@ -427,20 +432,28 @@ export default function SoundsScreen() {
     [word],
   );
 
+  const sendAnalysis = useCallback(async () => {
+    if (!lastReport.current) return;
+    const report = lastReport.current;
+    setExportMsg('Preparing analysis file…');
+    try {
+      const prepared = await prepareAnalysis(report);
+      await sharePreparedExport(
+        prepared,
+        `English Tutor analysis: ${report.word}`,
+      );
+      setExportMsg(`Sent file: ${prepared.filename}`);
+    } catch (e) {
+      setExportMsg(e instanceof Error ? e.message : String(e));
+    }
+  }, []);
+
   const exportAnalysis = useCallback(async () => {
     if (!lastReport.current) return;
     const report = lastReport.current;
     setExportMsg('Saving analysis… If asked, choose Downloads.');
     try {
       const saved = await saveAnalysis(report);
-      setSavedExport({
-        kind: 'analysis',
-        saved,
-        title: `English Tutor analysis: ${report.word}`,
-        message:
-          `English Tutor analysis: ${report.word} ` +
-          `(grade ${report.overallGrade ?? '—'})`,
-      });
       setExportMsg(saved.message);
     } catch (e) {
       setExportMsg(
@@ -448,18 +461,6 @@ export default function SoundsScreen() {
       );
     }
   }, []);
-
-  const shareExport = useCallback(async () => {
-    if (!savedExport) return;
-    try {
-      await shareSavedExport(savedExport.saved, savedExport.title, savedExport.message);
-    } catch (e) {
-      setExportMsg(
-        `Share failed: ${e instanceof Error ? e.message : String(e)}\n` +
-          `The file is still saved as ${savedExport.saved.filename}.`,
-      );
-    }
-  }, [savedExport]);
 
   // Grade rendered successfully: clear the crash marker.
   useEffect(() => {
@@ -641,8 +642,11 @@ export default function SoundsScreen() {
                   return `${w.text} ${r?.overallGrade ?? '—'}`;
                 }).join(' · ')}
               </Text>
-              <Pressable style={styles.exportBtn} onPress={() => void exportProof()}>
-                <Text style={styles.exportText}>⬇️ Save proof test to Downloads</Text>
+              <Pressable style={styles.exportBtn} onPress={() => void sendProof()}>
+                <Text style={styles.exportText}>📤 Send proof test file</Text>
+              </Pressable>
+              <Pressable style={styles.secondary} onPress={() => void exportProof()}>
+                <Text style={styles.secondaryText}>⬇️ Save proof test to Downloads</Text>
               </Pressable>
               <Pressable style={styles.secondary} onPress={exitProof}>
                 <Text style={styles.secondaryText}>Back to practice</Text>
@@ -672,21 +676,25 @@ export default function SoundsScreen() {
             </Pressable>
           )}
           {hasExport && !proofDone && (
-            <Pressable
-              style={styles.exportBtn}
-              disabled={phase === 'scoring'}
-              onPress={() => void exportAnalysis()}
-            >
-              <Text style={styles.exportText}>⬇️ Save analysis to Downloads</Text>
-            </Pressable>
+            <>
+              <Pressable
+                style={styles.exportBtn}
+                disabled={phase === 'scoring'}
+                onPress={() => void sendAnalysis()}
+              >
+                <Text style={styles.exportText}>📤 Send analysis file</Text>
+              </Pressable>
+              <Pressable
+                style={styles.secondary}
+                disabled={phase === 'scoring'}
+                onPress={() => void exportAnalysis()}
+              >
+                <Text style={styles.secondaryText}>⬇️ Save analysis to Downloads</Text>
+              </Pressable>
+            </>
           )}
           {!!exportMsg && (
             <Text style={[styles.exportMsg, styles.center]}>{exportMsg}</Text>
-          )}
-          {savedExport && (
-            <Pressable style={styles.secondary} onPress={() => void shareExport()}>
-              <Text style={styles.secondaryText}>📤 Share saved file</Text>
-            </Pressable>
           )}
           <Pressable
             style={styles.secondary}

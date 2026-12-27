@@ -4,12 +4,13 @@
 // phonemes, quality verdict — so he can send it to the assistant and
 // we analyze rhythm/pronunciation together against the real audio.
 // Format: single .json with WAVs embedded base64 (no zip lib in APK).
-// Primary save is user-visible Downloads through Android SAF; a copy
-// also stays in the app document directory for Share/fallback.
+// Primary route is native file sharing (expo-sharing) straight from
+// the app document directory; Downloads through Android SAF remains
+// as a secondary save option.
 // Assistant decodes:
 //   python3 -c "import json,base64; d=json.load(open(f)); \
 //     open('raw.wav','wb').write(base64.b64decode(d['audio']['rawWavBase64']))"
-import { Platform, Share } from 'react-native';
+import { Platform } from 'react-native';
 
 function fs(): any {
   return require('expo-file-system/legacy');
@@ -320,35 +321,78 @@ async function saveJson(filename: string, payload: unknown): Promise<SavedExport
   }
 }
 
+function proofFilename(bundle: ProofBundle): string {
+  return `english-tutor-proof-${exportStamp(bundle.exportedAt)}.json`;
+}
+
+function analysisFilename(report: AnalysisReport): string {
+  const safeWord = report.word.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+  return `english-tutor-analysis-${safeWord}-${exportStamp(report.exportedAt)}.json`;
+}
+
+async function prepareJson(
+  filename: string,
+  payload: unknown,
+): Promise<SavedExport> {
+  const documentUri = `${fs().documentDirectory}${filename}`;
+  await fs().writeAsStringAsync(documentUri, JSON.stringify(payload));
+  return {
+    filename,
+    documentUri,
+    downloadsUri: null,
+    savedToDownloads: false,
+    locationLabel: 'the app',
+    message: `Ready to send: ${filename}`,
+  };
+}
+
+export async function prepareProof(bundle: ProofBundle): Promise<SavedExport> {
+  return prepareJson(proofFilename(bundle), bundle);
+}
+
+export async function prepareAnalysis(
+  report: AnalysisReport,
+): Promise<SavedExport> {
+  return prepareJson(analysisFilename(report), report);
+}
+
 export async function saveProof(bundle: ProofBundle): Promise<SavedExport> {
-  return saveJson(
-    `english-tutor-proof-${exportStamp(bundle.exportedAt)}.json`,
-    bundle,
-  );
+  return saveJson(proofFilename(bundle), bundle);
 }
 
 export async function saveAnalysis(report: AnalysisReport): Promise<SavedExport> {
-  const safeWord = report.word.toLowerCase().replace(/[^a-z0-9]+/g, '-');
-  return saveJson(
-    `english-tutor-analysis-${safeWord}-${exportStamp(report.exportedAt)}.json`,
-    report,
-  );
+  return saveJson(analysisFilename(report), report);
 }
 
-// Secondary path only: Android/RN Share can drop attachments in some
-// targets, so saving to Downloads above is the reliable route.
-export async function shareSavedExport(
+// Primary route: native Android share sheet with the actual JSON file
+// attached (expo-sharing). Lazy-required and guarded so this JS can
+// also run on the previous APK, where the native module is absent.
+export async function sharePreparedExport(
   saved: SavedExport,
   title: string,
-  message?: string,
 ): Promise<void> {
-  let shareUrl = saved.downloadsUri ?? saved.documentUri;
-  if (!saved.downloadsUri) {
-    try {
-      shareUrl = await fs().getContentUriAsync(saved.documentUri);
-    } catch {
-      // file:// fallback; some targets still accept it
-    }
+  let Sharing: any;
+  try {
+    Sharing = require('expo-sharing');
+  } catch {
+    throw new Error(
+      'This version cannot send files yet. Install the new English Tutor v4 APK, then tap Send again.',
+    );
   }
-  await Share.share({ title, message: message ?? title, url: shareUrl });
+  let available = false;
+  try {
+    available = await Sharing.isAvailableAsync();
+  } catch {
+    available = false;
+  }
+  if (!available) {
+    throw new Error(
+      'File sending is not available in this version. Install the new English Tutor v4 APK, then tap Send again.',
+    );
+  }
+  await Sharing.shareAsync(saved.documentUri, {
+    mimeType: 'application/json',
+    dialogTitle: title,
+    UTI: 'public.json',
+  });
 }

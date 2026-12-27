@@ -9,7 +9,7 @@
         "foregroundImage": "./assets/adaptive-icon.png",
         "backgroundColor": "#0a101c"
       },
-      "versionCode": 3
+      "versionCode": 4
     },
     "name": "English Tutor",
     "orientation": "portrait",
@@ -25,7 +25,8 @@
       "onnxruntime-react-native",
       "./plugins/withOrtRnFix.js",
       "./plugins/withArm64Only.js",
-      "./plugins/withVoiceCapture.js"
+      "./plugins/withVoiceCapture.js",
+      "expo-sharing"
     ],
     "scheme": "englishtutor",
     "slug": "english-tutor",
