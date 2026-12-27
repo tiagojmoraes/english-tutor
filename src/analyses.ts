@@ -23,6 +23,8 @@ export type ThreeAnalyses = {
     identity: number; // 0..1
     heard: string;
     extraSyllableSuspect: boolean;
+    namedWord: string; // free-decode naming (gate v8)
+    namedDelta: number;
     layerVotes: {
       structure: number;
       sequence: number;
@@ -99,6 +101,8 @@ export function buildAnalyses(
       identity: scored.identity,
       heard: scored.heard,
       extraSyllableSuspect: scored.identityFeatures.extraSyllableSuspect === 1,
+      namedWord: scored.identityFeatures.namedWord,
+      namedDelta: Math.round(scored.identityFeatures.namedDelta * 10) / 10,
       layerVotes: {
         structure: scored.identityFeatures.layerStructure,
         sequence: scored.identityFeatures.layerSequence,

@@ -16,6 +16,7 @@
 // Model output frames are 20 ms (Zipformer subsampling 2 over 10 ms
 // fbank shift) — rhythm durations use FRAME_MS, not 10.
 import { VOCAB, WORDS, Word, unitTokens } from './words';
+import { nameSpoken } from './naming';
 
 // Accepted native/learner variants per unit (partial credit, -1 nat).
 const VARIANTS: Record<string, string[]> = {
@@ -183,6 +184,10 @@ export type ScoreResult = {
     layerLanguage: number;
     layerNeighbor: number;
     layerTotal: number;
+    // Gate v8: free-decode naming — best dictionary word explaining
+    // the sound and its CTC margin over the target.
+    namedWord: string;
+    namedDelta: number;
   };
 };
 
@@ -904,6 +909,8 @@ export function scoreWord(
     layerLanguage: 0,
     layerNeighbor: 0,
     layerTotal: 0,
+    namedWord: '',
+    namedDelta: 0,
   };
   // Minimal-pair suspicion (gate v3): a HIGH phoneme grade harvested
   // while the free decode is far from the target (confusability-
@@ -977,28 +984,42 @@ export function scoreWord(
     durationPenalty +
     0.65;
   const identity = 1 / (1 + Math.exp(-z));
-  // Layered wall votes, exactly as prototyped in chat bench
-  // (workspace/proof/bench/layered-wall-chat-test.md): hóspede/woman
-  // and sítio/sit reached 7/8 while 24 correct words stayed <=5.
+  // Layered wall v8, exactly as prototyped in chat bench
+  // (workspace/proof/bench/layered-wall-v8-chat-test.md): strong
+  // structure/sequence votes + free-decode naming capped at 2.
+  // seven/six and estoico/young blocked at 7; 24 correct words
+  // none blocked (22 pass, this/cat doubt at 6).
   {
     const VOWELS = new Set(['i','ɪ','e','ɛ','æ','a','ɑ','ɔ','o','ʊ','u','ʌ','ə','ɚ','ɝ','aɪ','aʊ','ɔɪ','eɪ','oʊ']);
     const extraNuclei = Math.max(0, identityFeatures.extraNuclei);
     const heardTrim = heard.replace(/[\s▁]+$/g, '');
     const heardLast = heardTrim.slice(-1);
-    identityFeatures.layerStructure = extraNuclei >= 1 ? 2 : 0;
+    const naming = nameSpoken(heardTokens, word.text, (toks) =>
+      ctcForward(toks, logProbs, frames, vocabSize),
+    );
+    identityFeatures.namedWord = naming.namedWord;
+    identityFeatures.namedDelta = naming.namedDelta;
+    const expectedSyllables = word.units.filter((u) => VOWELS.has(u)).length;
+    const nucleiDiff = identityFeatures.nuclei - expectedSyllables;
+    identityFeatures.layerStructure = Math.max(
+      extraNuclei >= 1 ? 3 : 0,
+      nucleiDiff >= 3 ? 4 : nucleiDiff >= 2 ? 2 : 0,
+    );
+    const wd = identityFeatures.weightedHeardDistance - 0.35 * ceilingFrac;
     identityFeatures.layerSequence =
-      (identityFeatures.weightedHeardDistance >= 1.0
-        ? 2
-        : identityFeatures.weightedHeardDistance >= 0.8
-          ? 1
-          : 0) + (identity < 0.55 ? 1 : 0);
+      (wd >= 1 ? 3 : wd >= 0.8 ? 2 : wd >= 0.6 ? 1 : 0) +
+      (identity < 0.55 ? 2 : identity < 0.7 ? 1 : 0);
     identityFeatures.layerFrequency =
       spectralDist !== null && spectralDist > 0.55 ? 1 : 0;
     identityFeatures.layerLanguage =
       (extraNuclei >= 1 && VOWELS.has(heardLast) && !VOWELS.has(finalUnit) ? 1 : 0) +
       (heard.includes('ɾ') ? 1 : 0);
-    identityFeatures.layerNeighbor =
-      identityFeatures.deltaNeighborExpandedPerToken <= -0.7 ? 1 : 0;
+    const namedAdj = naming.namedDelta - 10 * ceilingFrac;
+    identityFeatures.layerNeighbor = Math.min(
+      2,
+      (namedAdj >= 6 ? 3 : namedAdj >= 3 ? 2 : namedAdj >= 1.5 ? 1 : 0) +
+        (identityFeatures.deltaNeighborExpandedPerToken <= -0.7 ? 1 : 0),
+    );
     identityFeatures.layerTotal =
       identityFeatures.layerStructure + identityFeatures.layerSequence +
       identityFeatures.layerFrequency + identityFeatures.layerLanguage +
