@@ -8,10 +8,10 @@ import { ScoreResult, scoreWord } from './score';
 import { saveAttempt } from './db';
 import { CapturedAudio, readCapturedWav, recordingUri } from './audioCapture';
 import { playPronunciation } from './pronounce';
-import { resampleTo16k } from './fbank';
 import {
   AnalysisReport,
   appVersion,
+  bytesToBase64,
   encodeWavBase64,
   prepareAnalysis,
   prepareProof,
@@ -41,6 +41,7 @@ export default function SoundsScreen() {
   const bufferBytes = useRef(0);
   const rateRef = useRef(16000);
   const fileUriRef = useRef('');
+  const startGapMsRef = useRef(0);
   const [audioDiag, setAudioDiag] = useState('');
   const [listenMsg, setListenMsg] = useState('');
   const [exportMsg, setExportMsg] = useState('');
@@ -140,6 +141,19 @@ export default function SoundsScreen() {
     }
   }, []);
 
+  const captureDiag = (a: CapturedAudio) => ({
+    captureFrames: a.frames,
+    captureChannels: a.channels,
+    captureFileBytes: a.fileBytes,
+    discontinuities: a.discontinuities,
+    maxJump: a.maxJump,
+    longestZeroRunMs: Math.round(a.longestZeroRunMs),
+    zeroPct: Math.round(a.zeroPct * 10) / 10,
+    bufferFrames: Math.floor(bufferBytes.current / 2),
+    frameDelta: Math.floor(bufferBytes.current / 2) - a.frames,
+    startGapMs: startGapMsRef.current,
+  });
+
   const stopAndScore = useCallback(async () => {
     if (timer.current) clearTimeout(timer.current);
     recordingRef.current = false;
@@ -161,7 +175,7 @@ export default function SoundsScreen() {
       if (audio.seconds < 0.3) throw new Error('short');
       const {
         logProbs, frames, vocabSize, quality, trimmedSeconds, segment,
-        raw16k, cleanedSamples, spectralDistance,
+        cleanedSamples, spectralDistance,
       } = await recognize(audio.samples, audio.sampleRate, setStepText, word);
       setAudioDiag(
         `${diag} · segments ${segment.count} · chosen ${segment.chosenSeconds.toFixed(1)}s ` +
@@ -217,6 +231,7 @@ export default function SoundsScreen() {
           encoding: audio.encoding,
           buffers: bufferCount.current,
           bufferBytes: bufferBytes.current,
+          ...captureDiag(audio),
           segments: segment.count,
           chosenSeconds: segment.chosenSeconds,
           chosenStartSeconds: segment.chosenStartSeconds,
@@ -235,9 +250,10 @@ export default function SoundsScreen() {
           noiseRms: quality.noiseRms,
           verdict: quality.verdict,
           cleaningApplied: quality.cleaningApplied,
-          rawWavBase64: encodeWavBase64(raw16k, 16000),
+          rawWavBase64: bytesToBase64(audio.rawBytes),
           cleanedWavBase64: encodeWavBase64(cleanedSamples, 16000),
-          wavSampleRate: 16000,
+          wavSampleRate: audio.sampleRate,
+          cleanedSampleRate: 16000,
         },
       };
       setHasExport(true);
@@ -271,6 +287,7 @@ export default function SoundsScreen() {
             encoding: captured.encoding,
             buffers: bufferCount.current,
             bufferBytes: bufferBytes.current,
+            ...captureDiag(captured),
             segments: null,
             chosenSeconds: null,
             chosenStartSeconds: null,
@@ -289,12 +306,10 @@ export default function SoundsScreen() {
             noiseRms: null,
             verdict: null,
             cleaningApplied: null,
-            rawWavBase64: encodeWavBase64(
-              resampleTo16k(captured.samples, captured.sampleRate),
-              16000,
-            ),
+            rawWavBase64: bytesToBase64(captured.rawBytes),
             cleanedWavBase64: null,
-            wavSampleRate: 16000,
+            wavSampleRate: captured.sampleRate,
+            cleanedSampleRate: 16000,
           },
         };
         setHasExport(true);
@@ -337,10 +352,14 @@ export default function SoundsScreen() {
     recordedMsRef.current = 0;
     setLevel(0);
     setAudioDiag('');
+    const streamStartedAt = Date.now();
     await stream.start();
     fileUriRef.current = recordingUri();
-    await stream.startFileRecordingAsync({ uri: fileUriRef.current, format: 'wav' });
     recordingRef.current = true;
+    await stream.startFileRecordingAsync({ uri: fileUriRef.current, format: 'wav' });
+    // Head gap: audio between stream start and file start is heard by
+    // the level meter but NOT in the raw file. Measured, exported.
+    startGapMsRef.current = Date.now() - streamStartedAt;
     setSecondsLeft(4);
     setPhase('recording');
     timer.current = setTimeout(() => void stopAndScore(), 4000);

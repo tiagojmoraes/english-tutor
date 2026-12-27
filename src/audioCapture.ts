@@ -16,6 +16,15 @@ export type CapturedAudio = {
   seconds: number;
   peak: number;
   fileBytes: number;
+  // Original WAV file bytes, untouched: raw export ships THESE, never
+  // a re-encode of converted/resampled samples (Tiago, 2026-12-27:
+  // exported raw already sounded cut, not fluid as spoken).
+  rawBytes: Uint8Array;
+  frames: number;
+  discontinuities: number; // sample-to-sample jumps > 0.5 (splice/gap sign)
+  maxJump: number;
+  longestZeroRunMs: number; // longest run of exact-zero samples
+  zeroPct: number;
 };
 
 const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
@@ -75,6 +84,12 @@ export function parseWav(bytes: Uint8Array): CapturedAudio {
   const frames = Math.floor(dataLen / (bytesPerSample * Math.max(channels, 1)));
   const samples = new Float32Array(frames);
   let peak = 0;
+  let discontinuities = 0;
+  let maxJump = 0;
+  let zeroRun = 0;
+  let longestZeroRun = 0;
+  let zeroCount = 0;
+  let prev = 0;
   for (let i = 0; i < frames; i++) {
     let sum = 0;
     for (let ch = 0; ch < channels; ch++) {
@@ -87,6 +102,17 @@ export function parseWav(bytes: Uint8Array): CapturedAudio {
     const v = sum / Math.max(channels, 1);
     samples[i] = v;
     peak = Math.max(peak, Math.abs(v));
+    if (i > 0) {
+      const jump = Math.abs(v - prev);
+      if (jump > maxJump) maxJump = jump;
+      if (jump > 0.5) discontinuities++;
+    }
+    prev = v;
+    if (v === 0) {
+      zeroCount++;
+      zeroRun++;
+      if (zeroRun > longestZeroRun) longestZeroRun = zeroRun;
+    } else zeroRun = 0;
   }
   return {
     samples,
@@ -96,6 +122,12 @@ export function parseWav(bytes: Uint8Array): CapturedAudio {
     seconds: sampleRate > 0 ? frames / sampleRate : 0,
     peak,
     fileBytes: bytes.length,
+    rawBytes: bytes,
+    frames,
+    discontinuities,
+    maxJump,
+    longestZeroRunMs: sampleRate > 0 ? (longestZeroRun / sampleRate) * 1000 : 0,
+    zeroPct: frames ? (zeroCount / frames) * 100 : 0,
   };
 }
 

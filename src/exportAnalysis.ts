@@ -102,6 +102,16 @@ export type AnalysisReport = {
     encoding: string;
     buffers: number;
     bufferBytes: number;
+    captureFrames?: number;
+    captureChannels?: number;
+    captureFileBytes?: number;
+    discontinuities?: number;
+    maxJump?: number;
+    longestZeroRunMs?: number;
+    zeroPct?: number;
+    bufferFrames?: number; // frames seen via onBuffer (100ms chunks)
+    frameDelta?: number; // bufferFrames - file frames (lost head/tail sign)
+    startGapMs?: number; // stream start -> file recording start
     segments: number | null;
     chosenSeconds: number | null;
     chosenStartSeconds: number | null;
@@ -120,11 +130,12 @@ export type AnalysisReport = {
     noiseRms: number | null;
     verdict: string | null;
     cleaningApplied: boolean | null; // spectral cleaning ran (noisy room only)
-    // Raw = full recording resampled to 16 kHz mono, before cleaning.
-    // Cleaned = exact segment the recognizer analyzed (16 kHz mono).
+    // Raw = ORIGINAL captured WAV file bytes, untouched (no resample,
+    // no re-encode, no trim). Cleaned = exact segment analyzed (16k).
     rawWavBase64: string;
     cleanedWavBase64: string | null;
-    wavSampleRate: 16000;
+    wavSampleRate: number; // raw file sample rate
+    cleanedSampleRate?: 16000;
   };
 };
 
