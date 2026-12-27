@@ -97,6 +97,8 @@ export type AnalysisReport = {
     chosenStartSeconds: number | null;
     expectedSeconds: number | null;
     candidateSeconds: number[] | null;
+    onsetMs: number | null;
+    offsetMs: number | null;
     snrDb: number | null;
     qualityPeak: number | null;
     clippingPct: number | null;

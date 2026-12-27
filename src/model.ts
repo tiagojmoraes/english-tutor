@@ -195,6 +195,8 @@ export async function recognize(
     ...cleaned.segment,
     chosenSeconds: cleaned.segment.candidateSeconds[chosenIdx] ?? cleaned.trimmedSeconds,
     chosenStartSeconds: cleaned.segment.candidateStartsSeconds[chosenIdx] ?? 0,
+    onsetMs: cleaned.segment.candidateOnsetMs[chosenIdx] ?? cleaned.segment.onsetMs,
+    offsetMs: cleaned.segment.candidateOffsetMs[chosenIdx] ?? cleaned.segment.offsetMs,
   };
   return {
     logProbs: best.logProbs,

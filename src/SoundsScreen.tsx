@@ -163,7 +163,7 @@ export default function SoundsScreen() {
         await recognize(audio.samples, audio.sampleRate, setStepText, word);
       setAudioDiag(
         `${diag} · segments ${segment.count} · chosen ${segment.chosenSeconds.toFixed(1)}s ` +
-          `(trimmed ${trimmedSeconds.toFixed(1)}s) · ` +
+          `(trimmed ${trimmedSeconds.toFixed(1)}s, ${segment.onsetMs}–${segment.offsetMs} ms) · ` +
           `SNR ${quality.snrDb.toFixed(0)} dB · audio ${quality.verdict}`,
       );
       await markStep('Scoring sounds…');
@@ -207,6 +207,8 @@ export default function SoundsScreen() {
           chosenStartSeconds: segment.chosenStartSeconds,
           expectedSeconds: segment.expectedSeconds,
           candidateSeconds: segment.candidateSeconds,
+          onsetMs: segment.onsetMs,
+          offsetMs: segment.offsetMs,
           snrDb: quality.snrDb,
           qualityPeak: quality.peak,
           clippingPct: quality.clippingPct,
@@ -254,6 +256,8 @@ export default function SoundsScreen() {
             chosenStartSeconds: null,
             expectedSeconds: null,
             candidateSeconds: null,
+            onsetMs: null,
+            offsetMs: null,
             snrDb: null,
             qualityPeak: null,
             clippingPct: null,

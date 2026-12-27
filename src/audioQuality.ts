@@ -23,6 +23,10 @@ export type SegmentInfo = {
   expectedSeconds: number;
   candidateSeconds: number[];
   candidateStartsSeconds: number[];
+  onsetMs: number; // chosen segment onset in raw recording
+  offsetMs: number; // chosen segment offset in raw recording
+  candidateOnsetMs: number[];
+  candidateOffsetMs: number[];
 };
 
 export type CleanResult = {
@@ -53,6 +57,22 @@ function frameRms(x: Float32Array): Float32Array {
     rms[f] = Math.sqrt(sum / FRAME);
   }
   return rms;
+}
+
+function frameZcr(x: Float32Array): Float32Array {
+  const n = Math.floor(x.length / FRAME);
+  const zcr = new Float32Array(n);
+  for (let f = 0; f < n; f++) {
+    let crossings = 0;
+    let prev = x[f * FRAME] >= 0 ? 1 : -1;
+    for (let i = 1; i < FRAME; i++) {
+      const sign = x[f * FRAME + i] >= 0 ? 1 : -1;
+      if (sign !== prev) crossings++;
+      prev = sign;
+    }
+    zcr[f] = crossings / FRAME;
+  }
+  return zcr;
 }
 
 function percentile(sorted: Float32Array, p: number): number {
@@ -189,14 +209,70 @@ function noiseProfile(x: Float32Array, speech: boolean[]): Float64Array {
 }
 
 
-type Island = { startF: number; endF: number; meanRms: number };
+type Island = { startF: number; endF: number; meanRms: number; meanZcr: number };
+
+// Adaptive endpointing (Tiago, 2026-12-27): detect where speech truly
+// starts/ends instead of a fixed cut. Hysteresis VAD — onset threshold
+// higher than offset — with 250 ms hangover so stop closures and soft
+// tails don't end the word early, and backtracking from the onset
+// trigger through low-energy fricative frames (ʃ s θ f) so the first
+// sound is not eaten. His "ship" sample: ʃ onset ~0.6 s at low RMS was
+// cut, only 0.34 s analyzed, ʃ and p scored as errors they never made.
+function detectSpeech(
+  rms: Float32Array,
+  zcr: Float32Array,
+  noiseRms: number,
+  peakRms: number,
+): { speech: boolean[]; onsetThresh: number; offsetThresh: number } {
+  const onsetThresh = Math.max(noiseRms * 3.5, peakRms * 0.07, 0.004);
+  const offsetThresh = Math.max(noiseRms * 1.8, peakRms * 0.022, 0.002);
+  const speech = new Array(rms.length).fill(false);
+  let active = false;
+  let below = 0;
+  let lastActive = -1;
+  for (let f = 0; f < rms.length; f++) {
+    if (!active) {
+      if (rms[f] > onsetThresh) {
+        active = true;
+        below = 0;
+        lastActive = f;
+        // Backtrack through fricative/soft onset frames.
+        let b = f;
+        while (
+          b > 0 &&
+          f - b < 35 &&
+          (rms[b - 1] > offsetThresh ||
+            (zcr[b - 1] > 0.28 && rms[b - 1] > noiseRms * 1.3))
+        ) b--;
+        for (let g = b; g <= f; g++) speech[g] = true;
+      }
+    } else if (rms[f] > offsetThresh || (zcr[f] > 0.3 && rms[f] > noiseRms * 1.5)) {
+      speech[f] = true;
+      lastActive = f;
+      below = 0;
+    } else {
+      below++;
+      if (below > 25) {
+        // 250 ms hangover elapsed: word ended at lastActive; keep a
+        // 100 ms tail for final consonant release.
+        for (let g = lastActive + 1; g <= Math.min(rms.length - 1, lastActive + 10); g++)
+          speech[g] = true;
+        active = false;
+        below = 0;
+      } else {
+        speech[f] = true; // inside hangover, provisionally speech
+      }
+    }
+  }
+  return { speech, onsetThresh, offsetThresh };
+}
 
 function expectedWordSeconds(units: number): number {
   // One spoken word: ~0.28 s base + ~0.13 s per sound, bounded.
   return Math.min(1.7, Math.max(0.4, 0.28 + 0.13 * Math.max(units, 1)));
 }
 
-function speechIslands(speech: boolean[], rms: Float32Array): Island[] {
+function speechIslands(speech: boolean[], rms: Float32Array, zcr: Float32Array): Island[] {
   // Fill gaps <=150 ms (stop closures inside a word) — shorter than the
   // old 300 ms fill + 100 ms expansion that merged separate talk into
   // one 5.9 s blob.
@@ -216,14 +292,43 @@ function speechIslands(speech: boolean[], rms: Float32Array): Island[] {
     if (on && start < 0) start = f;
     if (!on && start >= 0) {
       let sum = 0;
-      for (let g = start; g < f; g++) sum += rms[g];
-      islands.push({ startF: start, endF: f, meanRms: sum / Math.max(f - start, 1) });
+      let zsum = 0;
+      for (let g = start; g < f; g++) { sum += rms[g]; zsum += zcr[g]; }
+      const len = Math.max(f - start, 1);
+      islands.push({ startF: start, endF: f, meanRms: sum / len, meanZcr: zsum / len });
       start = -1;
     }
   }
-  // Drop clicks (<120 ms) when real islands exist.
-  const real = islands.filter((i) => i.endF - i.startF >= 12);
-  return real.length ? real : islands;
+  // Merge a fricative island into a neighbour within 300 ms: ʃ/s/θ
+  // onsets often detach from the vowel at low energy and must travel
+  // with the word, not be discarded as breath.
+  const merged: Island[] = [];
+  for (const isl of islands) {
+    const prev = merged[merged.length - 1];
+    if (
+      prev &&
+      isl.startF - prev.endF <= 30 &&
+      (prev.meanZcr > 0.3 || isl.meanZcr > 0.3)
+    ) {
+      const len = isl.endF - prev.startF;
+      prev.meanRms =
+        (prev.meanRms * (prev.endF - prev.startF) + isl.meanRms * (isl.endF - isl.startF)) / len;
+      prev.meanZcr =
+        (prev.meanZcr * (prev.endF - prev.startF) + isl.meanZcr * (isl.endF - isl.startF)) / len;
+      prev.endF = isl.endF;
+    } else merged.push({ ...isl });
+  }
+  // Breath/click rejection: short, weak, noise-like bursts (high ZCR,
+  // low energy) are breathing or handling clicks, not a word — drop
+  // them when a real island exists. Short strong bursts (<80 ms) too.
+  const maxMean = Math.max(...merged.map((i) => i.meanRms), 1e-6);
+  const real = merged.filter((i) => {
+    const dur = i.endF - i.startF;
+    if (dur < 8) return false;
+    if (dur < 20 && i.meanZcr > 0.42 && i.meanRms < maxMean * 0.35) return false;
+    return dur >= 12;
+  });
+  return real.length ? real : merged;
 }
 
 function rankIslands(islands: Island[], expectedSec: number): Island[] {
@@ -237,7 +342,8 @@ function rankIslands(islands: Island[], expectedSec: number): Island[] {
       const score =
         -Math.abs(Math.log(dur / expectedSec)) * 2 +
         (isl.meanRms / maxRms) * 0.7 +
-        (isl.startF / totalF) * 0.15;
+        (isl.startF / totalF) * 0.15 -
+        (isl.meanZcr > 0.42 && isl.meanRms < maxRms * 0.35 ? 0.9 : 0); // breath-like
       return { isl, score };
     })
     .sort((a, b) => b.score - a.score)
@@ -257,7 +363,7 @@ function longIslandWindows(isl: Island, rms: Float32Array, expectedSec: number):
     let sum = 0;
     for (let f = startF; f < endF; f++) sum += rms[f];
     windows.push({
-      isl: { startF, endF, meanRms: sum / Math.max(endF - startF, 1) },
+      isl: { startF, endF, meanRms: sum / Math.max(endF - startF, 1), meanZcr: isl.meanZcr },
       energy: sum,
     });
     if (startF + winF >= isl.endF) break;
@@ -273,6 +379,30 @@ function longIslandWindows(isl: Island, rms: Float32Array, expectedSec: number):
   return picked.length ? picked : [isl];
 }
 
+// Expand a chosen island: 150 ms pre-roll + 200 ms post-roll retained,
+// and enforce a minimum duration from the expected word length by
+// growing into adjacent low-energy/fricative frames (preferring the
+// side that still looks like speech). A 3-sound word must never be
+// analyzed as a 0.34 s slice of its middle.
+function expandIsland(
+  isl: Island,
+  rms: Float32Array,
+  zcr: Float32Array,
+  expectedSec: number,
+  offsetThresh: number,
+): Island {
+  let startF = Math.max(0, isl.startF - 15);
+  let endF = Math.min(rms.length, isl.endF + 20);
+  const minF = Math.round(expectedSec * 0.85 * 100);
+  const sideScore = (f: number) =>
+    f < 0 || f >= rms.length ? -1 : rms[f] / Math.max(offsetThresh, 1e-6) + zcr[f];
+  while (endF - startF < minF && (startF > 0 || endF < rms.length)) {
+    if (sideScore(startF - 1) >= sideScore(endF)) startF = Math.max(0, startF - 1);
+    else endF = Math.min(rms.length, endF + 1);
+  }
+  return { ...isl, startF, endF };
+}
+
 export function cleanAudio(input: Float32Array, expectedUnits = 3): CleanResult {
   const originalSeconds = input.length / SR;
   let peak = 0;
@@ -286,12 +416,11 @@ export function cleanAudio(input: Float32Array, expectedUnits = 3): CleanResult 
 
   const hp = highPass(input);
   const rms = frameRms(hp);
+  const zcr = frameZcr(hp);
   const sorted = Float32Array.from(rms).sort();
   const noiseRms = Math.max(percentile(sorted, 0.2), 1e-6);
   const peakRms = percentile(sorted, 0.98);
-  // VAD: speech frames well above noise floor and a fraction of peak.
-  const thresh = Math.max(noiseRms * 2, peakRms * 0.03, 0.003);
-  const rawSpeech: boolean[] = Array.from(rms, (r) => r > thresh);
+  const { speech: rawSpeech, offsetThresh } = detectSpeech(rms, zcr, noiseRms, peakRms);
   // Segment selection: speech islands from the RAW VAD (150 ms gap fill
   // inside speechIslands). The old 300 ms fill + 100 ms expansion merged
   // talking around the word into one blob — Tiago's 5.9 s "easy" was
@@ -299,7 +428,7 @@ export function cleanAudio(input: Float32Array, expectedUnits = 3): CleanResult 
   // matches the expected word duration is analyzed (+100 ms context),
   // with up to 4 candidates for recognizer scoring in model.ts.
   const expectedSec = expectedWordSeconds(expectedUnits);
-  const islands = speechIslands(rawSpeech, rms);
+  const islands = speechIslands(rawSpeech, rms, zcr);
   const ranked = islands.length ? rankIslands(islands, expectedSec) : [];
   let candidateIslands: Island[] = [];
   if (ranked.length) {
@@ -317,6 +446,9 @@ export function cleanAudio(input: Float32Array, expectedUnits = 3): CleanResult 
       }
     }
   }
+  candidateIslands = candidateIslands.map((isl) =>
+    expandIsland(isl, rms, zcr, expectedSec, offsetThresh),
+  );
   // Speech mask for noise profile / gate: islands expanded 100 ms so
   // soft onsets (s, θ, w) survive cleaning.
   const speech: boolean[] = new Array(rms.length).fill(false);
@@ -363,6 +495,10 @@ export function cleanAudio(input: Float32Array, expectedUnits = 3): CleanResult 
         expectedSeconds: expectedSec,
         candidateSeconds: [originalSeconds],
         candidateStartsSeconds: [0],
+        onsetMs: 0,
+        offsetMs: Math.round(originalSeconds * 1000),
+        candidateOnsetMs: [0],
+        candidateOffsetMs: [Math.round(originalSeconds * 1000)],
       },
       trimmedSeconds: originalSeconds,
       originalSeconds,
@@ -384,7 +520,7 @@ export function cleanAudio(input: Float32Array, expectedUnits = 3): CleanResult 
   }
   // Slice each candidate island/window with 100 ms context, peak
   // normalize each for the recognizer.
-  const pad = Math.floor(0.1 * SR);
+  const pad = 0; // pre/post-roll retained in expandIsland
   const sliceCandidate = (isl: Island): Float32Array => {
     const start = Math.max(0, isl.startF * FRAME - pad);
     const end = Math.min(cleaned.length, isl.endF * FRAME + pad);
@@ -411,6 +547,10 @@ export function cleanAudio(input: Float32Array, expectedUnits = 3): CleanResult 
       candidateStartsSeconds: candidateIslands.map(
         (isl) => Math.max(0, isl.startF * FRAME - pad) / SR,
       ),
+      onsetMs: candidateIslands[0].startF * 10,
+      offsetMs: candidateIslands[0].endF * 10,
+      candidateOnsetMs: candidateIslands.map((isl) => isl.startF * 10),
+      candidateOffsetMs: candidateIslands.map((isl) => isl.endF * 10),
     },
     trimmedSeconds: chosen.length / SR,
     originalSeconds,
