@@ -11,7 +11,9 @@
 // startup crashed the app on launch before any tab rendered.
 import { computeFbank, resampleTo16k } from './fbank';
 import { clearStep, markStep } from './diag';
-import { AudioQuality, cleanAudio } from './audioQuality';
+import { AudioQuality, SegmentInfo, cleanAudio } from './audioQuality';
+import { scoreWord } from './score';
+import type { Word } from './words';
 
 const MODEL_URL =
   'https://huggingface.co/anyspeech/zipa-small-crctc-500k/resolve/main/model.int8.onnx';
@@ -66,6 +68,7 @@ export async function recognize(
   samples: Float32Array,
   sampleRate: number,
   onStep?: StepCallback,
+  word?: Word,
 ): Promise<{
   logProbs: Float32Array;
   frames: number;
@@ -73,6 +76,7 @@ export async function recognize(
   quality: AudioQuality;
   trimmedSeconds: number;
   originalSeconds: number;
+  segment: SegmentInfo;
 }> {
   const step = async (label: string) => {
     onStep?.(label);
@@ -101,7 +105,7 @@ export async function recognize(
   // VAD trim, spectral subtraction from the silence noise profile, gate,
   // peak normalize, quality verdict. Bad audio is refused with a tutor
   // message instead of grading garbage. No CMVN (verified unnecessary).
-  const cleaned = cleanAudio(mono16k);
+  const cleaned = cleanAudio(mono16k, word?.units.length ?? 3);
   const { quality } = cleaned;
   if (quality.bad) {
     const why =
@@ -112,53 +116,90 @@ export async function recognize(
           : "The room is too noisy for me to hear you well. A quieter place, close to the phone, and try again.";
     throw new Error(why);
   }
-  mono16k = cleaned.samples;
-  const fbank = computeFbank(mono16k);
-  const frames = Math.min(fbank.frames, MAX_FRAMES);
-  const features = fbank.features.slice(0, frames * 80);
-  if (frames < 5) throw new Error('Too short, try again');
-  for (let i = 0; i < features.length; i++) {
-    if (!Number.isFinite(features[i])) features[i] = 0;
-  }
   await step('Opening engine…');
   const sess = await getSession();
   await step('Engine ready. Analyzing…');
   const { Tensor } = require('onnxruntime-react-native');
-  const x = new Tensor('float32', features, [1, frames, 80]);
-  const xLens = new Tensor('int64', BigInt64Array.from([BigInt(frames)]), [1]);
-  const out = await sess.run({ x, x_lens: xLens });
-  await step('Analysis done');
-  const logProbsTensor = out.log_probs;
-  if (!logProbsTensor) throw new Error(`No log_probs in output: ${Object.keys(out).join(',')}`);
-  const lenData = out.log_probs_len?.data as BigInt64Array | undefined;
-  const outFrames = lenData ? Number(lenData[0]) : logProbsTensor.dims[1];
-  const data = logProbsTensor.data as Float32Array;
-  const vocabSize = logProbsTensor.dims[2];
-  if (!Number.isFinite(vocabSize) || vocabSize <= 0 || vocabSize > 1024) {
-    throw new Error(`Bad vocab size: ${vocabSize}`);
+
+  const runCandidate = async (audio: Float32Array) => {
+    const fbank = computeFbank(audio);
+    const frames = Math.min(fbank.frames, MAX_FRAMES);
+    const features = fbank.features.slice(0, frames * 80);
+    if (frames < 5) throw new Error('Too short, try again');
+    for (let i = 0; i < features.length; i++) {
+      if (!Number.isFinite(features[i])) features[i] = 0;
+    }
+    const x = new Tensor('float32', features, [1, frames, 80]);
+    const xLens = new Tensor('int64', BigInt64Array.from([BigInt(frames)]), [1]);
+    const out = await sess.run({ x, x_lens: xLens });
+    const logProbsTensor = out.log_probs;
+    if (!logProbsTensor) throw new Error(`No log_probs in output: ${Object.keys(out).join(',')}`);
+    const lenData = out.log_probs_len?.data as BigInt64Array | undefined;
+    const outFrames = lenData ? Number(lenData[0]) : logProbsTensor.dims[1];
+    const data = logProbsTensor.data as Float32Array;
+    const vocabSize = logProbsTensor.dims[2];
+    if (!Number.isFinite(vocabSize) || vocabSize <= 0 || vocabSize > 1024) {
+      throw new Error(`Bad vocab size: ${vocabSize}`);
+    }
+    // Bound frames by every source of truth, and COPY the data out of
+    // the ORT tensor: its buffer is native-backed and may be freed
+    // after run() returns; scoring freed memory = white screen.
+    const boundedFrames = Math.max(
+      0,
+      Math.min(
+        Number.isFinite(outFrames) ? outFrames : 0,
+        logProbsTensor.dims[1] ?? 0,
+        Math.floor(data.length / vocabSize),
+        2000,
+      ),
+    );
+    if (boundedFrames < 1) throw new Error('Engine returned no frames');
+    return {
+      logProbs: new Float32Array(data.subarray(0, boundedFrames * vocabSize)),
+      frames: boundedFrames,
+      vocabSize,
+    };
+  };
+
+  // Segment selection: when several speech islands/windows compete and
+  // the expected word is known, score each candidate with the
+  // recognizer and keep the best match. Talking around the word then
+  // can't poison the grade; the heuristic order breaks near-ties.
+  const candidates = cleaned.candidates.length ? cleaned.candidates : [cleaned.samples];
+  let chosenIdx = 0;
+  let best = await runCandidate(candidates[0]);
+  if (word && candidates.length > 1) {
+    let bestScore = scoreWord(word, best.logProbs, best.frames, best.vocabSize).overall;
+    for (let i = 1; i < candidates.length; i++) {
+      try {
+        const alt = await runCandidate(candidates[i]);
+        const altScore = scoreWord(word, alt.logProbs, alt.frames, alt.vocabSize).overall;
+        // Small prior for heuristic rank: only switch on a clear win.
+        if (altScore > bestScore + 0.03) {
+          best = alt;
+          bestScore = altScore;
+          chosenIdx = i;
+        }
+      } catch {
+        // A bad candidate must not kill a good first result.
+      }
+    }
   }
-  // Bound frames by every source of truth, and COPY the data out of the
-  // ORT tensor: its buffer is native-backed and may be freed after run()
-  // returns; scoring reading freed memory = white screen on return.
-  const boundedFrames = Math.max(
-    0,
-    Math.min(
-      Number.isFinite(outFrames) ? outFrames : 0,
-      logProbsTensor.dims[1] ?? 0,
-      Math.floor(data.length / vocabSize),
-      2000,
-    ),
-  );
-  if (boundedFrames < 1) throw new Error('Engine returned no frames');
-  const logProbs = new Float32Array(data.subarray(0, boundedFrames * vocabSize));
+  await step('Analysis done');
   await clearStep();
+  const segment: SegmentInfo = {
+    ...cleaned.segment,
+    chosenSeconds: cleaned.segment.candidateSeconds[chosenIdx] ?? cleaned.trimmedSeconds,
+    chosenStartSeconds: cleaned.segment.candidateStartsSeconds[chosenIdx] ?? 0,
+  };
   return {
-    logProbs,
-    frames: boundedFrames,
-    vocabSize,
+    logProbs: best.logProbs,
+    frames: best.frames,
+    vocabSize: best.vocabSize,
     quality,
-    trimmedSeconds: cleaned.trimmedSeconds,
+    trimmedSeconds: segment.chosenSeconds,
     originalSeconds: cleaned.originalSeconds,
+    segment,
   };
 }
 

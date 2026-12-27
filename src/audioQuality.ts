@@ -16,8 +16,23 @@ export type AudioQuality = {
   bad: boolean;
 };
 
+export type SegmentInfo = {
+  count: number; // speech islands found
+  chosenSeconds: number; // chosen island/window, incl. 100 ms context
+  chosenStartSeconds: number;
+  expectedSeconds: number;
+  candidateSeconds: number[];
+  candidateStartsSeconds: number[];
+};
+
 export type CleanResult = {
-  samples: Float32Array; // cleaned, trimmed, 16 kHz mono
+  samples: Float32Array; // cleaned chosen segment, 16 kHz mono
+  // Up to 4 candidate segments (best heuristic first). When the caller
+  // knows the expected word, model.ts scores each candidate with the
+  // recognizer and keeps the best-matching one — talking before/after
+  // the word must not destroy alignment (Tiago's 5.9 s "easy").
+  candidates: Float32Array[];
+  segment: SegmentInfo;
   trimmedSeconds: number;
   originalSeconds: number;
   quality: AudioQuality;
@@ -173,7 +188,92 @@ function noiseProfile(x: Float32Array, speech: boolean[]): Float64Array {
   return mag;
 }
 
-export function cleanAudio(input: Float32Array): CleanResult {
+
+type Island = { startF: number; endF: number; meanRms: number };
+
+function expectedWordSeconds(units: number): number {
+  // One spoken word: ~0.28 s base + ~0.13 s per sound, bounded.
+  return Math.min(1.7, Math.max(0.4, 0.28 + 0.13 * Math.max(units, 1)));
+}
+
+function speechIslands(speech: boolean[], rms: Float32Array): Island[] {
+  // Fill gaps <=150 ms (stop closures inside a word) — shorter than the
+  // old 300 ms fill + 100 ms expansion that merged separate talk into
+  // one 5.9 s blob.
+  const filled = speech.slice();
+  let gap = 0;
+  for (let f = 0; f < filled.length; f++) {
+    if (!filled[f]) gap++;
+    else {
+      if (gap > 0 && gap <= 15) for (let g = f - gap; g < f; g++) filled[g] = true;
+      gap = 0;
+    }
+  }
+  const islands: Island[] = [];
+  let start = -1;
+  for (let f = 0; f <= filled.length; f++) {
+    const on = f < filled.length && filled[f];
+    if (on && start < 0) start = f;
+    if (!on && start >= 0) {
+      let sum = 0;
+      for (let g = start; g < f; g++) sum += rms[g];
+      islands.push({ startF: start, endF: f, meanRms: sum / Math.max(f - start, 1) });
+      start = -1;
+    }
+  }
+  // Drop clicks (<120 ms) when real islands exist.
+  const real = islands.filter((i) => i.endF - i.startF >= 12);
+  return real.length ? real : islands;
+}
+
+function rankIslands(islands: Island[], expectedSec: number): Island[] {
+  const maxRms = Math.max(...islands.map((i) => i.meanRms), 1e-6);
+  const totalF = Math.max(...islands.map((i) => i.endF), 1);
+  return islands
+    .map((isl) => {
+      const dur = (isl.endF - isl.startF) / 100; // 10 ms frames
+      // Duration closeness dominates; energy next; slight preference
+      // for the later island (people often talk, then say the word).
+      const score =
+        -Math.abs(Math.log(dur / expectedSec)) * 2 +
+        (isl.meanRms / maxRms) * 0.7 +
+        (isl.startF / totalF) * 0.15;
+      return { isl, score };
+    })
+    .sort((a, b) => b.score - a.score)
+    .map((x) => x.isl);
+}
+
+// A single island far longer than one word (continuous talking / noise
+// everywhere): slide an expected-length window and keep the strongest
+// few as candidates for recognizer scoring.
+function longIslandWindows(isl: Island, rms: Float32Array, expectedSec: number): Island[] {
+  const winF = Math.round(Math.min(1.8, Math.max(0.45, expectedSec * 1.35)) * 100);
+  const stepF = 25; // 250 ms
+  const windows: { isl: Island; energy: number }[] = [];
+  for (let s = isl.startF; s + winF <= isl.endF + stepF; s += stepF) {
+    const startF = Math.min(s, Math.max(isl.startF, isl.endF - winF));
+    const endF = Math.min(isl.endF, startF + winF);
+    let sum = 0;
+    for (let f = startF; f < endF; f++) sum += rms[f];
+    windows.push({
+      isl: { startF, endF, meanRms: sum / Math.max(endF - startF, 1) },
+      energy: sum,
+    });
+    if (startF + winF >= isl.endF) break;
+  }
+  windows.sort((a, b) => b.energy - a.energy);
+  const picked: Island[] = [];
+  for (const w of windows) {
+    if (picked.length >= 4) break;
+    // Avoid near-duplicate overlapping windows.
+    if (picked.some((p) => Math.abs(p.startF - w.isl.startF) < winF / 2)) continue;
+    picked.push(w.isl);
+  }
+  return picked.length ? picked : [isl];
+}
+
+export function cleanAudio(input: Float32Array, expectedUnits = 3): CleanResult {
   const originalSeconds = input.length / SR;
   let peak = 0;
   let clipped = 0;
@@ -191,30 +291,45 @@ export function cleanAudio(input: Float32Array): CleanResult {
   const peakRms = percentile(sorted, 0.98);
   // VAD: speech frames well above noise floor and a fraction of peak.
   const thresh = Math.max(noiseRms * 2, peakRms * 0.03, 0.003);
-  const speech: boolean[] = Array.from(rms, (r) => r > thresh);
-  // Fill gaps shorter than 300 ms inside speech (stop consonants and
-  // quiet syllables must not split the word), then expand each speech
-  // region by 100 ms so soft onsets (s, θ, w) are not eaten by trim.
-  let gap = 0;
-  for (let f = 0; f < speech.length; f++) {
-    if (!speech[f]) {
-      gap++;
+  const rawSpeech: boolean[] = Array.from(rms, (r) => r > thresh);
+  // Segment selection: speech islands from the RAW VAD (150 ms gap fill
+  // inside speechIslands). The old 300 ms fill + 100 ms expansion merged
+  // talking around the word into one blob — Tiago's 5.9 s "easy" was
+  // analyzed whole and alignment died. Now only the island that best
+  // matches the expected word duration is analyzed (+100 ms context),
+  // with up to 4 candidates for recognizer scoring in model.ts.
+  const expectedSec = expectedWordSeconds(expectedUnits);
+  const islands = speechIslands(rawSpeech, rms);
+  const ranked = islands.length ? rankIslands(islands, expectedSec) : [];
+  let candidateIslands: Island[] = [];
+  if (ranked.length) {
+    const bestDur = (ranked[0].endF - ranked[0].startF) / 100;
+    if (islands.length === 1 && bestDur > expectedSec * 1.9 + 0.35) {
+      candidateIslands = longIslandWindows(ranked[0], rms, expectedSec);
     } else {
-      if (gap > 0 && gap <= 30) for (let g = f - gap; g < f; g++) speech[g] = true;
-      gap = 0;
+      candidateIslands = ranked.slice(0, 4);
+      // A long top candidate among several islands also gets windowed.
+      if (bestDur > expectedSec * 1.9 + 0.35) {
+        candidateIslands = [
+          ...longIslandWindows(ranked[0], rms, expectedSec).slice(0, 3),
+          ...ranked.slice(1, 2),
+        ];
+      }
     }
   }
-  const expanded = speech.slice();
-  speech.forEach((s, f) => {
-    if (s) for (let g = Math.max(0, f - 10); g <= Math.min(speech.length - 1, f + 10); g++) expanded[g] = true;
+  // Speech mask for noise profile / gate: islands expanded 100 ms so
+  // soft onsets (s, θ, w) survive cleaning.
+  const speech: boolean[] = new Array(rms.length).fill(false);
+  islands.forEach((isl) => {
+    for (let f = Math.max(0, isl.startF - 10); f < Math.min(rms.length, isl.endF + 10); f++) {
+      speech[f] = true;
+    }
   });
-  for (let f = 0; f < speech.length; f++) speech[f] = expanded[f];
   const firstSpeech = speech.indexOf(true);
-  const lastSpeech = speech.lastIndexOf(true);
   let speechSum = 0;
   let speechCount = 0;
-  speech.forEach((s, f) => {
-    if (s) {
+  rawSpeech.forEach((on, f) => {
+    if (on) {
       speechSum += rms[f] * rms[f];
       speechCount++;
     }
@@ -237,8 +352,22 @@ export function cleanAudio(input: Float32Array): CleanResult {
     bad,
   };
 
-  if (firstSpeech < 0) {
-    return { samples: hp, trimmedSeconds: originalSeconds, originalSeconds, quality };
+  if (firstSpeech < 0 || !candidateIslands.length) {
+    return {
+      samples: hp,
+      candidates: [hp],
+      segment: {
+        count: 0,
+        chosenSeconds: originalSeconds,
+        chosenStartSeconds: 0,
+        expectedSeconds: expectedSec,
+        candidateSeconds: [originalSeconds],
+        candidateStartsSeconds: [0],
+      },
+      trimmedSeconds: originalSeconds,
+      originalSeconds,
+      quality,
+    };
   }
 
   // Clean: spectral subtraction with silence noise profile, then a
@@ -253,21 +382,37 @@ export function cleanAudio(input: Float32Array): CleanResult {
     gain += (target - gain) * 0.35; // smooth, no pumping clicks
     for (let i = 0; i < FRAME; i++) cleaned[f * FRAME + i] *= gain;
   }
-  const pad = Math.floor(0.08 * SR);
-  const start = Math.max(0, firstSpeech * FRAME - pad);
-  const end = Math.min(cleaned.length, (lastSpeech + 1) * FRAME + pad);
-  cleaned = cleaned.slice(start, end);
-
-  // Peak normalize for the recognizer.
-  let cpeak = 0;
-  for (let i = 0; i < cleaned.length; i++) cpeak = Math.max(cpeak, Math.abs(cleaned[i]));
-  if (cpeak > 0) {
-    const g = 0.9 / cpeak;
-    for (let i = 0; i < cleaned.length; i++) cleaned[i] *= g;
-  }
+  // Slice each candidate island/window with 100 ms context, peak
+  // normalize each for the recognizer.
+  const pad = Math.floor(0.1 * SR);
+  const sliceCandidate = (isl: Island): Float32Array => {
+    const start = Math.max(0, isl.startF * FRAME - pad);
+    const end = Math.min(cleaned.length, isl.endF * FRAME + pad);
+    const out = cleaned.slice(start, end);
+    let cpeak = 0;
+    for (let i = 0; i < out.length; i++) cpeak = Math.max(cpeak, Math.abs(out[i]));
+    if (cpeak > 0) {
+      const g = 0.9 / cpeak;
+      for (let i = 0; i < out.length; i++) out[i] *= g;
+    }
+    return out;
+  };
+  const candidates = candidateIslands.map(sliceCandidate);
+  const chosen = candidates[0];
   return {
-    samples: cleaned,
-    trimmedSeconds: cleaned.length / SR,
+    samples: chosen,
+    candidates,
+    segment: {
+      count: islands.length,
+      chosenSeconds: chosen.length / SR,
+      chosenStartSeconds: Math.max(0, candidateIslands[0].startF * FRAME - pad) / SR,
+      expectedSeconds: expectedSec,
+      candidateSeconds: candidates.map((c) => c.length / SR),
+      candidateStartsSeconds: candidateIslands.map(
+        (isl) => Math.max(0, isl.startF * FRAME - pad) / SR,
+      ),
+    },
+    trimmedSeconds: chosen.length / SR,
     originalSeconds,
     quality,
   };

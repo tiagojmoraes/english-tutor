@@ -34,6 +34,7 @@ export default function SoundsScreen() {
   const [listenMsg, setListenMsg] = useState('');
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [level, setLevel] = useState(0); // live input level 0..1 (peak)
+  const [secondsLeft, setSecondsLeft] = useState(4);
   const recordingRef = useRef(false);
   const speechSeenRef = useRef(false);
   const silenceMsRef = useRef(0);
@@ -73,8 +74,9 @@ export default function SoundsScreen() {
         silenceMsRef.current = 0;
       } else if (speechSeenRef.current) {
         silenceMsRef.current += bufferMs;
-        // ~1.2s of silence after speech: stop by itself.
-        if (silenceMsRef.current > 1200 && recordedMsRef.current > 800) {
+        // ~0.9s of silence after speech: stop by itself. Shorter
+        // window = less talking around the word in the capture.
+        if (silenceMsRef.current > 900 && recordedMsRef.current > 700) {
           recordingRef.current = false;
           stopRef.current();
         }
@@ -120,6 +122,7 @@ export default function SoundsScreen() {
     if (timer.current) clearTimeout(timer.current);
     recordingRef.current = false;
     setLevel(0);
+    setStepText('Got it — analyzing your sounds…');
     setPhase('scoring');
     try {
       const meta = await stream.stopFileRecordingAsync();
@@ -132,13 +135,11 @@ export default function SoundsScreen() {
       setAudioDiag(diag);
       await markStep(diag);
       if (audio.seconds < 0.3) throw new Error('short');
-      const { logProbs, frames, vocabSize, quality, trimmedSeconds } = await recognize(
-        audio.samples,
-        audio.sampleRate,
-        setStepText,
-      );
+      const { logProbs, frames, vocabSize, quality, trimmedSeconds, segment } =
+        await recognize(audio.samples, audio.sampleRate, setStepText, word);
       setAudioDiag(
-        `${diag} · trimmed ${trimmedSeconds.toFixed(1)}s · ` +
+        `${diag} · segments ${segment.count} · chosen ${segment.chosenSeconds.toFixed(1)}s ` +
+          `(trimmed ${trimmedSeconds.toFixed(1)}s) · ` +
           `SNR ${quality.snrDb.toFixed(0)} dB · audio ${quality.verdict}`,
       );
       await markStep('Scoring sounds…');
@@ -192,13 +193,24 @@ export default function SoundsScreen() {
     fileUriRef.current = recordingUri();
     await stream.startFileRecordingAsync({ uri: fileUriRef.current, format: 'wav' });
     recordingRef.current = true;
+    setSecondsLeft(4);
     setPhase('recording');
-    timer.current = setTimeout(() => void stopAndScore(), 6000);
+    timer.current = setTimeout(() => void stopAndScore(), 4000);
   }, [stream, stopAndScore]);
 
   useEffect(() => {
     stopRef.current = () => void stopAndScore();
   }, [stopAndScore]);
+
+  // Visible countdown while recording (max 4s, silence stops sooner).
+  useEffect(() => {
+    if (phase !== 'recording') return;
+    const started = Date.now();
+    const id = setInterval(() => {
+      setSecondsLeft(Math.max(0, 4 - (Date.now() - started) / 1000));
+    }, 100);
+    return () => clearInterval(id);
+  }, [phase]);
 
   const nextWord = useCallback(() => {
     // Half focused practice words, half any of the 125,881 dictionary words:
@@ -357,7 +369,7 @@ export default function SoundsScreen() {
             </Pressable>
             <Text style={styles.micLabel}>
               {phase === 'recording'
-                ? 'Listening… I stop by myself when you finish'
+                ? `Listening… speak now (${secondsLeft.toFixed(1)}s)`
                 : phase === 'scoring'
                   ? stepText || 'Analyzing your sounds…'
                   : result
