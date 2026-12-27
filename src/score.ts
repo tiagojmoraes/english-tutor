@@ -122,6 +122,10 @@ export type ScoreResult = {
     heardDistance: number; // normalized token edit distance
     meanAlt: number;
     meanGop: number;
+    frames: number;
+    targetTokens: number;
+    heardTokens: number;
+    minUnitScore: number;
   };
 };
 
@@ -494,15 +498,20 @@ export function scoreWord(
   //  deltaHeardPerToken target vs free greedy decode sequence
   //  heardDistance    token edit distance, greedy decode vs target
   //  meanAlt/meanGop  per-unit substitution evidence / peak GOP
-  // Calibrated 2026-12-27 on corpus20 (Tiago correct, mean identity
-  // 0.62) + native US correct (0.72) vs wrong-target controls
-  // (Tiago 0.35, native 0.29). Separation is modest because hard
-  // correct words (church/cat/ship — motor ceiling) live near wrong
-  // controls; ceiling-unit fraction earns allowance so the gate does
-  // not re-punish known motor ceilings. Caps: wrong <=25,
-  // borderline <=45. Extra texugo rule: a long mismatch already
-  // grades <=55 raw with identity <0.5 — that is another word, cap
-  // 25 (no correct corpus word graded under 62 raw).
+  // Calibrated 2026-12-27 on corpus20 (Tiago correct) + native US
+  // correct vs wrong-target controls, then recalibrated the same
+  // day after Tiago said "truco" (Portuguese) for target think and
+  // harvested raw 70 / borderline cap 45: wrong word must cap 25,
+  // while the 20 correct corpus words stay uncapped. Three changes:
+  // ceiling-unit allowance raised (hard correct words ship/this/
+  // church were borderline-capped; their weak units are known motor
+  // ceilings, not identity evidence), a segment-duration penalty
+  // (truco arrived in a 1.42 s segment for a ~0.5 s word — phoneme
+  // harvesting over a long segment; frames/token above 13 is
+  // penalized, capped so a clear correct word survives), and the
+  // texugo rule widened (raw <=58 with heard distance >=0.8 is
+  // another word; no correct corpus word graded under 62 raw).
+  // Caps: wrong <=25, borderline <=45.
   const heard = greedyDecode(logProbs, frames, vocabSize);
   const heardTokens: number[] = [];
   {
@@ -561,21 +570,34 @@ export function scoreWord(
       lev(tokens, heardTokens) / Math.max(tokens.length, heardTokens.length, 1),
     meanAlt: mean(unitScores.map((u) => u.evidenceAlt)),
     meanGop: mean(unitScores.map((u) => u.gop)),
+    frames,
+    targetTokens: tokens.length,
+    heardTokens: heardTokens.length,
+    minUnitScore: Math.min(...unitScores.map((u) => u.score)),
   };
   const ceilingFrac =
     word.units.filter((u) => CEILING_UNITS.has(u)).length / word.units.length;
+  const framesPerToken = frames / Math.max(tokens.length, 1);
+  const durationPenalty = Math.min(
+    1.2,
+    5 * Math.max(0, Math.log(framesPerToken / 13)),
+  );
   const z =
     1.1 * (identityFeatures.logPPerFrame + 1.35) +
     1.8 * (identityFeatures.deltaAltPerFrame + 0.08) +
     0.35 * (identityFeatures.meanAlt + 2.2) -
     1.6 * (identityFeatures.heardDistance - 0.85) +
     0.5 * (identityFeatures.meanGop + 2.85) +
-    1.2 * ceilingFrac +
-    0.35 * (identityFeatures.deltaHeardPerToken + 2.2) +
-    0.5;
+    3.2 * ceilingFrac +
+    0.35 * (identityFeatures.deltaHeardPerToken + 2.2) -
+    durationPenalty +
+    0.65;
   const identity = 1 / (1 + Math.exp(-z));
   const identityVerdict: IdentityVerdict =
-    identity < 0.15 || (overallRaw <= 0.55 && identity < 0.5)
+    identity < 0.15 ||
+    (overallRaw <= 0.58 &&
+      identityFeatures.heardDistance >= 0.8 &&
+      identity < 0.8)
       ? 'wrong'
       : identity < 0.28
         ? 'borderline'
