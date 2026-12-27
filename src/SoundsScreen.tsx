@@ -11,10 +11,12 @@ import { playPronunciation } from './pronounce';
 import { resampleTo16k } from './fbank';
 import {
   AnalysisReport,
+  SavedExport,
   appVersion,
   encodeWavBase64,
-  shareAnalysis,
-  shareProof,
+  saveAnalysis,
+  saveProof,
+  shareSavedExport,
 } from './exportAnalysis';
 
 type Phase = 'checking' | 'needModel' | 'downloading' | 'ready' | 'recording' | 'scoring';
@@ -42,6 +44,12 @@ export default function SoundsScreen() {
   const [listenMsg, setListenMsg] = useState('');
   const [exportMsg, setExportMsg] = useState('');
   const [hasExport, setHasExport] = useState(false);
+  const [savedExport, setSavedExport] = useState<{
+    kind: 'proof' | 'analysis';
+    saved: SavedExport;
+    title: string;
+    message: string;
+  } | null>(null);
   const lastReport = useRef<AnalysisReport | null>(null);
   // Proof test: fixed corpus spoken in sequence, exported as one bundle.
   const [proofIndex, setProofIndex] = useState<number | null>(null);
@@ -217,6 +225,7 @@ export default function SoundsScreen() {
       };
       setHasExport(true);
       setExportMsg('');
+      setSavedExport(null);
       if (proofIndexRef.current !== null && lastReport.current) {
         proofReports.current[proofIndexRef.current] = lastReport.current;
       }
@@ -266,6 +275,8 @@ export default function SoundsScreen() {
           },
         };
         setHasExport(true);
+        setExportMsg('');
+        setSavedExport(null);
       }
       // Quality verdicts are tutor speech, shown as-is; other errors keep detail.
       setError(
@@ -284,6 +295,7 @@ export default function SoundsScreen() {
     setResult(null);
     setHasExport(false);
     setExportMsg('');
+    setSavedExport(null);
     lastReport.current = null;
     const perm = await requestRecordingPermissionsAsync();
     if (!perm.granted) {
@@ -333,6 +345,7 @@ export default function SoundsScreen() {
     setListenMsg('');
     setHasExport(false);
     setExportMsg('');
+    setSavedExport(null);
     lastReport.current = null;
     if (proofIndex !== null) {
       const next = proofIndex + 1;
@@ -359,6 +372,7 @@ export default function SoundsScreen() {
     setListenMsg('');
     setHasExport(false);
     setExportMsg('');
+    setSavedExport(null);
     lastReport.current = null;
   }, []);
 
@@ -369,6 +383,7 @@ export default function SoundsScreen() {
     setError('');
     setHasExport(false);
     setExportMsg('');
+    setSavedExport(null);
     lastReport.current = null;
     setWord(randomWord());
   }, []);
@@ -377,9 +392,9 @@ export default function SoundsScreen() {
     const results = proofReports.current.filter(
       (r): r is AnalysisReport => r !== null,
     );
-    setExportMsg('Preparing proof file…');
+    setExportMsg('Saving proof test… If asked, choose Downloads.');
     try {
-      const uri = await shareProof({
+      const saved = await saveProof({
         format: 'english-tutor-proof',
         formatVersion: 1,
         exportedAt: new Date().toISOString(),
@@ -387,7 +402,13 @@ export default function SoundsScreen() {
         wordCount: results.length,
         results,
       });
-      setExportMsg(`Saved: ${uri.split('/').pop()} (${results.length} words)`);
+      setSavedExport({
+        kind: 'proof',
+        saved,
+        title: 'English Tutor proof test',
+        message: `English Tutor proof test (${results.length} words)`,
+      });
+      setExportMsg(`${saved.message}\n${results.length} words included.`);
     } catch (e) {
       setExportMsg(`Export failed: ${e instanceof Error ? e.message : String(e)}`);
     }
@@ -408,16 +429,37 @@ export default function SoundsScreen() {
 
   const exportAnalysis = useCallback(async () => {
     if (!lastReport.current) return;
-    setExportMsg('Preparing file…');
+    const report = lastReport.current;
+    setExportMsg('Saving analysis… If asked, choose Downloads.');
     try {
-      const uri = await shareAnalysis(lastReport.current);
-      setExportMsg(`Saved: ${uri.split('/').pop()}`);
+      const saved = await saveAnalysis(report);
+      setSavedExport({
+        kind: 'analysis',
+        saved,
+        title: `English Tutor analysis: ${report.word}`,
+        message:
+          `English Tutor analysis: ${report.word} ` +
+          `(grade ${report.overallGrade ?? '—'})`,
+      });
+      setExportMsg(saved.message);
     } catch (e) {
       setExportMsg(
         `Export failed: ${e instanceof Error ? e.message : String(e)}`,
       );
     }
   }, []);
+
+  const shareExport = useCallback(async () => {
+    if (!savedExport) return;
+    try {
+      await shareSavedExport(savedExport.saved, savedExport.title, savedExport.message);
+    } catch (e) {
+      setExportMsg(
+        `Share failed: ${e instanceof Error ? e.message : String(e)}\n` +
+          `The file is still saved as ${savedExport.saved.filename}.`,
+      );
+    }
+  }, [savedExport]);
 
   // Grade rendered successfully: clear the crash marker.
   useEffect(() => {
@@ -600,7 +642,7 @@ export default function SoundsScreen() {
                 }).join(' · ')}
               </Text>
               <Pressable style={styles.exportBtn} onPress={() => void exportProof()}>
-                <Text style={styles.exportText}>📤 Send proof test</Text>
+                <Text style={styles.exportText}>💾 Save proof test to Downloads</Text>
               </Pressable>
               <Pressable style={styles.secondary} onPress={exitProof}>
                 <Text style={styles.secondaryText}>Back to practice</Text>
@@ -629,16 +671,23 @@ export default function SoundsScreen() {
               <Text style={styles.secondaryText}>Exit proof test</Text>
             </Pressable>
           )}
-          {hasExport && (
+          {hasExport && !proofDone && (
             <Pressable
               style={styles.exportBtn}
               disabled={phase === 'scoring'}
               onPress={() => void exportAnalysis()}
             >
-              <Text style={styles.exportText}>📤 Send analysis</Text>
+              <Text style={styles.exportText}>💾 Save analysis to Downloads</Text>
             </Pressable>
           )}
-          {!!exportMsg && <Text style={[styles.small, styles.center]}>{exportMsg}</Text>}
+          {!!exportMsg && (
+            <Text style={[styles.exportMsg, styles.center]}>{exportMsg}</Text>
+          )}
+          {savedExport && (
+            <Pressable style={styles.secondary} onPress={() => void shareExport()}>
+              <Text style={styles.secondaryText}>📤 Share saved file</Text>
+            </Pressable>
+          )}
           <Pressable
             style={styles.secondary}
             disabled={phase === 'scoring'}
@@ -692,6 +741,7 @@ const styles = StyleSheet.create({
     borderWidth: 1, borderColor: '#ffd166', backgroundColor: '#2a2110',
   },
   exportText: { color: '#ffd166', fontSize: 16, fontWeight: '800' },
+  exportMsg: { color: '#d7e6f5', fontSize: 15, lineHeight: 22, marginTop: 12 },
   secondary: {
     borderRadius: 16, paddingVertical: 12, alignItems: 'center', marginTop: 10,
     borderWidth: 1, borderColor: '#2a4a6b',

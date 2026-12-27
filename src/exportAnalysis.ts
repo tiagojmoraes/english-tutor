@@ -3,12 +3,13 @@
 // that was actually analyzed, per-phoneme scores with timing, heard
 // phonemes, quality verdict — so he can send it to the assistant and
 // we analyze rhythm/pronunciation together against the real audio.
-// Format: single .json with WAVs embedded base64 (no zip lib in APK,
-// expo-sharing not native in current build; RN Share + Android
-// content:// URI from expo-file-system). Assistant decodes:
+// Format: single .json with WAVs embedded base64 (no zip lib in APK).
+// Primary save is user-visible Downloads through Android SAF; a copy
+// also stays in the app document directory for Share/fallback.
+// Assistant decodes:
 //   python3 -c "import json,base64; d=json.load(open(f)); \
 //     open('raw.wav','wb').write(base64.b64decode(d['audio']['rawWavBase64']))"
-import { Share } from 'react-native';
+import { Platform, Share } from 'react-native';
 
 function fs(): any {
   return require('expo-file-system/legacy');
@@ -120,9 +121,6 @@ export function appVersion(): string {
   }
 }
 
-// Write the report JSON to document directory and open the Android
-// share sheet with its content:// URI. Returns the file path so the
-// UI can show it as fallback if sharing is unavailable.
 export type ProofBundle = {
   format: 'english-tutor-proof';
   formatVersion: 1;
@@ -132,36 +130,225 @@ export type ProofBundle = {
   results: AnalysisReport[];
 };
 
-export async function shareProof(bundle: ProofBundle): Promise<string> {
-  const stamp = bundle.exportedAt.replace(/[:.]/g, '-');
-  return shareJson(`proof-test-${stamp}.json`, bundle, 'English Tutor proof test');
-}
+export type SavedExport = {
+  filename: string;
+  documentUri: string;
+  downloadsUri: string | null;
+  savedToDownloads: boolean;
+  locationLabel: string;
+  message: string;
+};
 
-export async function shareAnalysis(report: AnalysisReport): Promise<string> {
-  const stamp = report.exportedAt.replace(/[:.]/g, '-');
-  const name = `analysis-${report.word}-${stamp}.json`;
-  return shareJson(
-    name,
-    report,
-    `English Tutor analysis: ${report.word}`,
-    `English Tutor analysis: ${report.word} (grade ${report.overallGrade ?? '—'})`,
+const EXPORT_DIRECTORY_FILE = 'export-directory-uri.txt';
+
+function exportStamp(exportedAt: string): string {
+  const date = new Date(exportedAt);
+  const valid = Number.isNaN(date.getTime()) ? new Date() : date;
+  const pad = (value: number) => String(value).padStart(2, '0');
+  return (
+    `${valid.getFullYear()}${pad(valid.getMonth() + 1)}${pad(valid.getDate())}` +
+    `-${pad(valid.getHours())}${pad(valid.getMinutes())}`
   );
 }
 
-async function shareJson(
-  name: string,
-  payload: unknown,
+function exportDirectoryPath(): string {
+  return `${fs().documentDirectory}${EXPORT_DIRECTORY_FILE}`;
+}
+
+async function rememberedDirectoryUri(): Promise<string | null> {
+  try {
+    const info = await fs().getInfoAsync(exportDirectoryPath());
+    if (!info.exists) return null;
+    const uri = (await fs().readAsStringAsync(exportDirectoryPath())).trim();
+    return uri.startsWith('content://') ? uri : null;
+  } catch {
+    return null;
+  }
+}
+
+async function rememberDirectoryUri(uri: string): Promise<void> {
+  try {
+    await fs().writeAsStringAsync(exportDirectoryPath(), uri);
+  } catch {
+    // The export itself already succeeded; the picker may appear next time.
+  }
+}
+
+async function forgetDirectoryUri(): Promise<void> {
+  try {
+    await fs().deleteAsync(exportDirectoryPath(), { idempotent: true });
+  } catch {
+    // A stale URI is retried/replaced on the next export.
+  }
+}
+
+function decodedUri(uri: string): string {
+  try {
+    return decodeURIComponent(uri);
+  } catch {
+    return uri;
+  }
+}
+
+function isDownloadsUri(uri: string): boolean {
+  const decoded = decodedUri(uri).toLowerCase();
+  return (
+    decoded.includes('primary:download') ||
+    decoded.includes('primary:downloads') ||
+    decoded.includes('/download/') ||
+    decoded.includes('/downloads/')
+  );
+}
+
+function actualFilename(uri: string, fallback: string): string {
+  const decoded = decodedUri(uri);
+  const tail = decoded.split('/').pop()?.split(':').pop()?.trim();
+  return tail && tail.toLowerCase().endsWith('.json') ? tail : fallback;
+}
+
+async function writeToDirectory(
+  directoryUri: string,
+  filename: string,
+  contents: string,
+): Promise<string> {
+  const saf = fs().StorageAccessFramework;
+  // Expo/Android SAF expects the display name without its extension;
+  // the JSON MIME type supplies `.json` (passing it can duplicate it).
+  const fileUri = await saf.createFileAsync(
+    directoryUri,
+    filename.replace(/\.json$/i, ''),
+    'application/json',
+  );
+  await saf.writeAsStringAsync(fileUri, contents);
+  return fileUri;
+}
+
+async function saveJson(filename: string, payload: unknown): Promise<SavedExport> {
+  const contents = JSON.stringify(payload);
+  const documentUri = `${fs().documentDirectory}${filename}`;
+
+  // Always keep the internal copy first. If SAF is denied/unavailable,
+  // the analysis is still preserved and Share remains possible.
+  await fs().writeAsStringAsync(documentUri, contents);
+
+  if (Platform.OS !== 'android') {
+    return {
+      filename,
+      documentUri,
+      downloadsUri: null,
+      savedToDownloads: false,
+      locationLabel: 'the app',
+      message: `Saved in the app: ${filename}`,
+    };
+  }
+
+  const saf = fs().StorageAccessFramework;
+  let directoryUri = await rememberedDirectoryUri();
+
+  if (directoryUri) {
+    try {
+      const downloadsUri = await writeToDirectory(directoryUri, filename, contents);
+      const savedFilename = actualFilename(downloadsUri, filename);
+      const inDownloads = isDownloadsUri(directoryUri) || isDownloadsUri(downloadsUri);
+      return {
+        filename: savedFilename,
+        documentUri,
+        downloadsUri,
+        savedToDownloads: inDownloads,
+        locationLabel: inDownloads ? 'Downloads' : 'the selected folder',
+        message: inDownloads
+          ? `Saved in Downloads: ${savedFilename}\nAttach this file from Downloads.`
+          : `Saved in the selected folder: ${savedFilename}`,
+      };
+    } catch {
+      // Permission may have been revoked or the folder removed. Clear
+      // it and ask once below instead of failing the whole export.
+      await forgetDirectoryUri();
+      directoryUri = null;
+    }
+  }
+
+  try {
+    // Android's folder is named `Download` internally and shown as
+    // Downloads. Opening the picker there makes the choice obvious.
+    const initialUri = saf.getUriForDirectoryInRoot('Download');
+    const permissions = await saf.requestDirectoryPermissionsAsync(initialUri);
+    if (!permissions.granted) {
+      return {
+        filename,
+        documentUri,
+        downloadsUri: null,
+        savedToDownloads: false,
+        locationLabel: 'the app',
+        message:
+          `Downloads was not selected. Saved in the app: ${filename}\n` +
+          'Tap Save again and choose Downloads to put it where you can find it.',
+      };
+    }
+
+    const grantedDirectoryUri = permissions.directoryUri;
+    const downloadsUri = await writeToDirectory(
+      grantedDirectoryUri,
+      filename,
+      contents,
+    );
+    await rememberDirectoryUri(grantedDirectoryUri);
+    const savedFilename = actualFilename(downloadsUri, filename);
+    const inDownloads =
+      isDownloadsUri(grantedDirectoryUri) || isDownloadsUri(downloadsUri);
+    return {
+      filename: savedFilename,
+      documentUri,
+      downloadsUri,
+      savedToDownloads: inDownloads,
+      locationLabel: inDownloads ? 'Downloads' : 'the selected folder',
+      message: inDownloads
+        ? `Saved in Downloads: ${savedFilename}\nAttach this file from Downloads.`
+        : `Saved in the selected folder: ${savedFilename}`,
+    };
+  } catch {
+    return {
+      filename,
+      documentUri,
+      downloadsUri: null,
+      savedToDownloads: false,
+      locationLabel: 'the app',
+      message:
+        `Could not save to Downloads. Saved in the app: ${filename}\n` +
+        'Tap Save again and choose Downloads.',
+    };
+  }
+}
+
+export async function saveProof(bundle: ProofBundle): Promise<SavedExport> {
+  return saveJson(
+    `english-tutor-proof-${exportStamp(bundle.exportedAt)}.json`,
+    bundle,
+  );
+}
+
+export async function saveAnalysis(report: AnalysisReport): Promise<SavedExport> {
+  const safeWord = report.word.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+  return saveJson(
+    `english-tutor-analysis-${safeWord}-${exportStamp(report.exportedAt)}.json`,
+    report,
+  );
+}
+
+// Secondary path only: Android/RN Share can drop attachments in some
+// targets, so saving to Downloads above is the reliable route.
+export async function shareSavedExport(
+  saved: SavedExport,
   title: string,
   message?: string,
-): Promise<string> {
-  const uri = `${fs().documentDirectory}${name}`;
-  await fs().writeAsStringAsync(uri, JSON.stringify(payload));
-  let shareUrl = uri;
-  try {
-    shareUrl = await fs().getContentUriAsync(uri);
-  } catch {
-    // file:// fallback; some targets still accept it
+): Promise<void> {
+  let shareUrl = saved.downloadsUri ?? saved.documentUri;
+  if (!saved.downloadsUri) {
+    try {
+      shareUrl = await fs().getContentUriAsync(saved.documentUri);
+    } catch {
+      // file:// fallback; some targets still accept it
+    }
   }
   await Share.share({ title, message: message ?? title, url: shareUrl });
-  return uri;
 }
