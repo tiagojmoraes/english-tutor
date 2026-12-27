@@ -48,15 +48,25 @@ export default function SoundsScreen() {
   const [exportMsg, setExportMsg] = useState('');
   const [hasExport, setHasExport] = useState(false);
   const lastReport = useRef<AnalysisReport | null>(null);
-  // Session bundle: every analysis of this sitting, last 20, so
-  // several words share in ONE file instead of one share per word
-  // (repeated same-file deliveries, Tiago 2026-12-27).
+  // Session bundle: every analysis of this sitting, so several words
+  // share in ONE file instead of one share per word (repeated
+  // same-file deliveries, Tiago 2026-12-27). The collection persists
+  // across word changes, results and errors with NO time limit: the
+  // button stays visible while he keeps speaking, and the bundle is
+  // cleared only after a successful share or an explicit clear
+  // (Tiago 2026-12-27: "enquanto eu estiver falando tem que aparecer
+  // continuar o botão... se passou um minuto não tem nada a ver").
   const sessionReports = useRef<AnalysisReport[]>([]);
   const [sessionCount, setSessionCount] = useState(0);
   const collectSession = (report: AnalysisReport) => {
-    sessionReports.current = [...sessionReports.current, report].slice(-20);
+    sessionReports.current = [...sessionReports.current, report];
     setSessionCount(sessionReports.current.length);
   };
+  const clearSession = useCallback(() => {
+    sessionReports.current = [];
+    setSessionCount(0);
+    setExportMsg('');
+  }, []);
   // Proof test: fixed corpus spoken in sequence, exported as one bundle.
   const [proofIndex, setProofIndex] = useState<number | null>(null);
   const [proofDone, setProofDone] = useState(false);
@@ -522,6 +532,12 @@ export default function SoundsScreen() {
         results,
       });
       await sharePreparedExport(prepared, 'English Tutor session');
+      // Sent: clear only the reports that went in this file. Anything
+      // spoken while the share sheet was open stays collected.
+      sessionReports.current = sessionReports.current.filter(
+        (r) => !results.includes(r),
+      );
+      setSessionCount(sessionReports.current.length);
       setExportMsg(
         `Sent file: ${prepared.filename}\n${results.length} words included: ${results.map((r) => r.word).join(', ')}`,
       );
@@ -791,17 +807,26 @@ export default function SoundsScreen() {
               >
                 <Text style={styles.secondaryText}>⬇️ Save analysis to Downloads</Text>
               </Pressable>
-              {sessionCount > 1 && (
-                <Pressable
-                  style={styles.exportBtn}
-                  disabled={phase === 'scoring'}
-                  onPress={() => void sendSession()}
-                >
-                  <Text style={styles.exportText}>
-                    📤 Send session file ({sessionCount} words)
-                  </Text>
-                </Pressable>
-              )}
+            </>
+          )}
+          {sessionCount >= 1 && (
+            <>
+              <Pressable
+                style={styles.exportBtn}
+                disabled={phase === 'scoring'}
+                onPress={() => void sendSession()}
+              >
+                <Text style={styles.exportText}>
+                  📤 Send session file ({sessionCount}{' '}
+                  {sessionCount === 1 ? 'word' : 'words'})
+                </Text>
+              </Pressable>
+              <Pressable style={styles.secondary} onPress={clearSession}>
+                <Text style={styles.secondaryText}>
+                  Clear session ({sessionCount}{' '}
+                  {sessionCount === 1 ? 'word' : 'words'})
+                </Text>
+              </Pressable>
             </>
           )}
           {!!exportMsg && (
