@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { requestRecordingPermissionsAsync, setAudioModeAsync, useAudioStream } from 'expo-audio';
-import { WORDS, Word, dictionarySize, randomDictionaryWord } from './words';
+import { PROOF_WORDS, WORDS, Word, dictionarySize, randomDictionaryWord } from './words';
 import { downloadModel, modelReady, recognize, testEngine } from './model';
 import { clearStep, markStep, readLastStep } from './diag';
 import { ScoreResult, scoreWord } from './score';
@@ -14,6 +14,7 @@ import {
   appVersion,
   encodeWavBase64,
   shareAnalysis,
+  shareProof,
 } from './exportAnalysis';
 
 type Phase = 'checking' | 'needModel' | 'downloading' | 'ready' | 'recording' | 'scoring';
@@ -42,6 +43,14 @@ export default function SoundsScreen() {
   const [exportMsg, setExportMsg] = useState('');
   const [hasExport, setHasExport] = useState(false);
   const lastReport = useRef<AnalysisReport | null>(null);
+  // Proof test: fixed corpus spoken in sequence, exported as one bundle.
+  const [proofIndex, setProofIndex] = useState<number | null>(null);
+  const [proofDone, setProofDone] = useState(false);
+  const proofReports = useRef<(AnalysisReport | null)[]>(
+    PROOF_WORDS.map(() => null),
+  );
+  const proofIndexRef = useRef<number | null>(null);
+  proofIndexRef.current = proofIndex;
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [level, setLevel] = useState(0); // live input level 0..1 (peak)
   const [secondsLeft, setSecondsLeft] = useState(4);
@@ -208,6 +217,9 @@ export default function SoundsScreen() {
       };
       setHasExport(true);
       setExportMsg('');
+      if (proofIndexRef.current !== null && lastReport.current) {
+        proofReports.current[proofIndexRef.current] = lastReport.current;
+      }
       setTimeout(() => {
         saveAttempt(word.text, word.focus, scored.overall, scored.heard, JSON.stringify(scored.units));
       }, 300);
@@ -316,15 +328,69 @@ export default function SoundsScreen() {
   }, [phase]);
 
   const nextWord = useCallback(() => {
-    // Half focused practice words, half any of the 125,881 dictionary words:
-    // the app must recognize far beyond a small list.
-    setWord((w) => (Math.random() < 0.5 ? randomWord(w.text) : randomDictionaryWord(w.text)));
     setResult(null);
     setError('');
     setListenMsg('');
     setHasExport(false);
     setExportMsg('');
     lastReport.current = null;
+    if (proofIndex !== null) {
+      const next = proofIndex + 1;
+      if (next >= PROOF_WORDS.length) {
+        setProofDone(true);
+      } else {
+        setProofIndex(next);
+        setWord(PROOF_WORDS[next]);
+      }
+      return;
+    }
+    // Half focused practice words, half any of the 125,881 dictionary words:
+    // the app must recognize far beyond a small list.
+    setWord((w) => (Math.random() < 0.5 ? randomWord(w.text) : randomDictionaryWord(w.text)));
+  }, [proofIndex]);
+
+  const startProof = useCallback(() => {
+    proofReports.current = PROOF_WORDS.map(() => null);
+    setProofDone(false);
+    setProofIndex(0);
+    setWord(PROOF_WORDS[0]);
+    setResult(null);
+    setError('');
+    setListenMsg('');
+    setHasExport(false);
+    setExportMsg('');
+    lastReport.current = null;
+  }, []);
+
+  const exitProof = useCallback(() => {
+    setProofIndex(null);
+    setProofDone(false);
+    setResult(null);
+    setError('');
+    setHasExport(false);
+    setExportMsg('');
+    lastReport.current = null;
+    setWord(randomWord());
+  }, []);
+
+  const exportProof = useCallback(async () => {
+    const results = proofReports.current.filter(
+      (r): r is AnalysisReport => r !== null,
+    );
+    setExportMsg('Preparing proof file…');
+    try {
+      const uri = await shareProof({
+        format: 'english-tutor-proof',
+        formatVersion: 1,
+        exportedAt: new Date().toISOString(),
+        appVersion: appVersion(),
+        wordCount: results.length,
+        results,
+      });
+      setExportMsg(`Saved: ${uri.split('/').pop()} (${results.length} words)`);
+    } catch (e) {
+      setExportMsg(`Export failed: ${e instanceof Error ? e.message : String(e)}`);
+    }
   }, []);
 
   const listen = useCallback(
@@ -366,7 +432,9 @@ export default function SoundsScreen() {
   return (
     <View>
       <Text style={styles.kicker}>
-        Sound by sound · {word.focus} · {dictionarySize().toLocaleString('en-US')} words
+        {proofIndex !== null
+          ? `Proof test · ${Math.min(proofIndex + 1, PROOF_WORDS.length)} of ${PROOF_WORDS.length}`
+          : `Sound by sound · ${word.focus} · ${dictionarySize().toLocaleString('en-US')} words`}
       </Text>
       <Text style={[styles.title, styles.center]}>{word.text}</Text>
       <Text style={styles.ipa}>
@@ -522,9 +590,45 @@ export default function SoundsScreen() {
               Speak close to the phone, in a quiet room.
             </Text>
           </View>
-          <Pressable style={styles.primary} onPress={nextWord}>
-            <Text style={styles.primaryText}>Next word</Text>
-          </Pressable>
+          {proofDone ? (
+            <>
+              <Text style={[styles.body, styles.center]}>
+                Proof test complete:{'\n'}
+                {PROOF_WORDS.map((w, i) => {
+                  const r = proofReports.current[i];
+                  return `${w.text} ${r?.overallGrade ?? '—'}`;
+                }).join(' · ')}
+              </Text>
+              <Pressable style={styles.exportBtn} onPress={() => void exportProof()}>
+                <Text style={styles.exportText}>📤 Send proof test</Text>
+              </Pressable>
+              <Pressable style={styles.secondary} onPress={exitProof}>
+                <Text style={styles.secondaryText}>Back to practice</Text>
+              </Pressable>
+            </>
+          ) : (
+            <Pressable style={styles.primary} onPress={nextWord}>
+              <Text style={styles.primaryText}>
+                {proofIndex !== null
+                  ? proofIndex + 1 >= PROOF_WORDS.length
+                    ? 'Finish proof test'
+                    : `Next (${proofIndex + 1} of ${PROOF_WORDS.length})`
+                  : 'Next word'}
+              </Text>
+            </Pressable>
+          )}
+          {proofIndex === null && !proofDone && (
+            <Pressable style={styles.secondary} onPress={startProof}>
+              <Text style={styles.secondaryText}>
+                🎯 Proof test ({PROOF_WORDS.length} words)
+              </Text>
+            </Pressable>
+          )}
+          {proofIndex !== null && !proofDone && (
+            <Pressable style={styles.secondary} onPress={exitProof}>
+              <Text style={styles.secondaryText}>Exit proof test</Text>
+            </Pressable>
+          )}
           {hasExport && (
             <Pressable
               style={styles.exportBtn}

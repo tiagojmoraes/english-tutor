@@ -123,23 +123,45 @@ export function appVersion(): string {
 // Write the report JSON to document directory and open the Android
 // share sheet with its content:// URI. Returns the file path so the
 // UI can show it as fallback if sharing is unavailable.
+export type ProofBundle = {
+  format: 'english-tutor-proof';
+  formatVersion: 1;
+  exportedAt: string;
+  appVersion: string;
+  wordCount: number;
+  results: AnalysisReport[];
+};
+
+export async function shareProof(bundle: ProofBundle): Promise<string> {
+  const stamp = bundle.exportedAt.replace(/[:.]/g, '-');
+  return shareJson(`proof-test-${stamp}.json`, bundle, 'English Tutor proof test');
+}
+
 export async function shareAnalysis(report: AnalysisReport): Promise<string> {
   const stamp = report.exportedAt.replace(/[:.]/g, '-');
   const name = `analysis-${report.word}-${stamp}.json`;
+  return shareJson(
+    name,
+    report,
+    `English Tutor analysis: ${report.word}`,
+    `English Tutor analysis: ${report.word} (grade ${report.overallGrade ?? '—'})`,
+  );
+}
+
+async function shareJson(
+  name: string,
+  payload: unknown,
+  title: string,
+  message?: string,
+): Promise<string> {
   const uri = `${fs().documentDirectory}${name}`;
-  await fs().writeAsStringAsync(uri, JSON.stringify(report));
+  await fs().writeAsStringAsync(uri, JSON.stringify(payload));
   let shareUrl = uri;
   try {
     shareUrl = await fs().getContentUriAsync(uri);
   } catch {
     // file:// fallback; some targets still accept it
   }
-  await Share.share({
-    title: `English Tutor analysis: ${report.word}`,
-    message: `English Tutor analysis: ${report.word} (grade ${
-      report.overallGrade ?? '—'
-    })`,
-    url: shareUrl,
-  });
+  await Share.share({ title, message: message ?? title, url: shareUrl });
   return uri;
 }

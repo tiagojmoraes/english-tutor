@@ -78,6 +78,24 @@ export const WORDS: Word[] = RAW.filter(([text], i) => RAW.findIndex(([t]) => t 
   ([text, ipa, focus]) => ({ text, units: ipa.split(' '), focus }),
 );
 
+// Proof corpus (Tiago, 2026-12-26): fixed 20 words covering the sounds
+// Brazilians struggle with, spoken in sequence and exported as ONE
+// bundle (audio + analysis per word) for joint review with the
+// assistant. Coverage: θ think, ð together/this, ʃ sheep/ship,
+// ʒ measure, tʃ church, dʒ judge, ŋ think/sing (+ŋk cluster),
+// ɪ sit/ship vs i sheep/easy, ʊ woman vs u zoo/music, æ cat, ʌ judge,
+// ə together/about, ɚ water/measure, w water/woman, v very, ɹ right/very,
+// z zoo/easy/music, s sit/this/sing, aɪ right/light, aʊ about.
+export const PROOF_WORDS: Word[] = [
+  ['together', 't ə ɡ ɛ ð ɚ'], ['water', 'w ɔ t ɚ'], ['woman', 'w ʊ m ə n'],
+  ['music', 'm j u z ɪ k'], ['easy', 'i z i'], ['sit', 's ɪ t'],
+  ['sheep', 'ʃ i p'], ['ship', 'ʃ ɪ p'], ['think', 'θ ɪ ŋ k'],
+  ['this', 'ð ɪ s'], ['very', 'v ɛ ɹ i'], ['right', 'ɹ aɪ t'],
+  ['light', 'l aɪ t'], ['measure', 'm ɛ ʒ ɚ'], ['church', 'tʃ ɝ tʃ'],
+  ['judge', 'dʒ ʌ dʒ'], ['sing', 's ɪ ŋ'], ['zoo', 'z u'],
+  ['cat', 'k æ t'], ['about', 'ə b aʊ t'],
+].map(([text, ipa]) => ({ text, units: ipa.split(' '), focus: 'proof test' }));
+
 // Full dictionary: 125,881 words from the CMU Pronouncing Dictionary,
 // converted to IPA units (src/dictData.ts). Never parse it into 125k
 // objects (freeze/OOM risk on phone): precompute line-start offsets once
