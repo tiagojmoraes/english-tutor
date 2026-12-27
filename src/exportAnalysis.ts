@@ -11,6 +11,7 @@
 //   python3 -c "import json,base64; d=json.load(open(f)); \
 //     open('raw.wav','wb').write(base64.b64decode(d['audio']['rawWavBase64']))"
 import { Platform } from 'react-native';
+import type { ThreeAnalyses } from './analyses';
 
 function fs(): any {
   return require('expo-file-system/legacy');
@@ -82,6 +83,7 @@ export type AnalysisReport = {
   spectralDistance?: number | null; // whole-word DTW vs native reference
   hasReference?: boolean; // bundled native reference exists for this word
   heard: string | null;
+  analyses?: ThreeAnalyses | null; // semantic / whole word / phonetic + bottleneck
   units: {
     unit: string;
     score: number; // 0..100

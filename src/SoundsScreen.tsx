@@ -5,6 +5,7 @@ import { PROOF_WORDS, WORDS, Word, dictionarySize, randomDictionaryWord } from '
 import { downloadModel, modelReady, recognize, testEngine } from './model';
 import { clearStep, markStep, readLastStep } from './diag';
 import { ScoreResult, scoreWord } from './score';
+import { ThreeAnalyses, analysisLines, buildAnalyses } from './analyses';
 import { saveAttempt } from './db';
 import { CapturedAudio, readCapturedWav, recordingUri } from './audioCapture';
 import { playPronunciation } from './pronounce';
@@ -34,6 +35,7 @@ export default function SoundsScreen() {
   const [progress, setProgress] = useState(0);
   const [word, setWord] = useState<Word>(() => WORDS[0]);
   const [result, setResult] = useState<ScoreResult | null>(null);
+  const [analyses, setAnalyses] = useState<ThreeAnalyses | null>(null);
   const [error, setError] = useState('');
   const [stepText, setStepText] = useState('');
   const [lastStep, setLastStep] = useState('');
@@ -212,6 +214,8 @@ export default function SoundsScreen() {
       await markStep('Showing grade…');
       setStepText('Showing grade…');
       setResult(scored);
+      const three = buildAnalyses(word, scored, segment, spectralDistance);
+      setAnalyses(three);
       // Debug export bundle: raw + cleaned audio, scores with timing,
       // quality/segment diagnostics — one shareable JSON (Tiago sends
       // it to the assistant for joint rhythm/pronunciation analysis).
@@ -231,6 +235,7 @@ export default function SoundsScreen() {
         spectralDistance,
         hasReference: spectralDistance !== null,
         heard: scored.heard,
+        analyses: three,
         units: scored.units.map((u) => ({
           unit: u.unit,
           score: Math.round(u.score * 100),
@@ -352,6 +357,7 @@ export default function SoundsScreen() {
   const startRecording = useCallback(async () => {
     setError('');
     setResult(null);
+    setAnalyses(null);
     setHasExport(false);
     setExportMsg('');
     lastReport.current = null;
@@ -403,6 +409,7 @@ export default function SoundsScreen() {
 
   const nextWord = useCallback(() => {
     setResult(null);
+    setAnalyses(null);
     setError('');
     setListenMsg('');
     setHasExport(false);
@@ -429,6 +436,7 @@ export default function SoundsScreen() {
     setProofIndex(0);
     setWord(PROOF_WORDS[0]);
     setResult(null);
+    setAnalyses(null);
     setError('');
     setListenMsg('');
     setHasExport(false);
@@ -440,6 +448,7 @@ export default function SoundsScreen() {
     setProofIndex(null);
     setProofDone(false);
     setResult(null);
+    setAnalyses(null);
     setError('');
     setHasExport(false);
     setExportMsg('');
@@ -701,6 +710,12 @@ export default function SoundsScreen() {
               {result.heard ? `I heard: /${result.heard}/` : 'I heard: (silence)'}
             </Text>
           )}
+          {result && analyses &&
+            analysisLines(analyses).map((line, i) => (
+              <Text key={i} style={[styles.small, styles.center]}>
+                {line}
+              </Text>
+            ))}
           {!!audioDiag && <Text style={[styles.small, styles.center]}>{audioDiag}</Text>}
           <View style={styles.micWrap}>
             <Pressable

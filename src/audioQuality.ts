@@ -85,10 +85,14 @@ function percentile(sorted: Float32Array, p: number): number {
   return sorted[Math.min(sorted.length - 1, Math.floor(p * sorted.length))];
 }
 
-// One-pole high-pass ~70 Hz: kills rumble/handling noise below voice.
+// One-pole high-pass 100 Hz: kills rumble/handling noise below voice.
+// Chat-approved denoise layer (Tiago listened, 2026-12-27): HP100 +
+// noise profile from the quietest frames + spectral gain floor +
+// gentle edge gate. Prototyped in chat on his session audios first,
+// then transferred here; raw export stays untouched.
 function highPass(x: Float32Array): Float32Array {
   const out = new Float32Array(x.length);
-  const alpha = 0.972; // fc ≈ 70 Hz at 16 kHz
+  const alpha = Math.exp((-2 * Math.PI * 100) / SR); // fc = 100 Hz
   let prevIn = 0;
   let prevOut = 0;
   for (let i = 0; i < x.length; i++) {
@@ -145,74 +149,77 @@ function fft(re: Float64Array, im: Float64Array, inverse: boolean) {
   }
 }
 
-function spectralSubtract(x: Float32Array, noiseMag: Float64Array): Float32Array {
-  const win = new Float64Array(FFT);
-  for (let i = 0; i < FFT; i++) win[i] = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / (FFT - 1));
-  const out = new Float32Array(x.length + FFT);
-  const norm = new Float32Array(x.length + FFT);
-  const alpha = 0.6; // subtraction factor (1.0 created artifacts in validation)
-  const beta = 0.05; // spectral floor (musical-noise guard)
-  for (let start = 0; start + FFT <= x.length + HOP; start += HOP) {
-    const re = new Float64Array(FFT);
-    const im = new Float64Array(FFT);
-    for (let i = 0; i < FFT; i++) {
-      const v = start + i < x.length ? x[start + i] : 0;
-      re[i] = v * win[i];
+// Chat-approved denoise (clean2 in chat): STFT 1024/hop 256, noise
+// magnitude = median spectrum of the quietest 20% of frames, gain
+// max(1 - 1.6*noise/mag, 0.03), then a gentle edge gate from a
+// 25 ms moving envelope so the road-noise head/tail fades out
+// without eating the first sound.
+function denoiseChat(x: Float32Array): Float32Array {
+  const N = 1024;
+  const H = 256;
+  if (x.length < N) return x;
+  const win = new Float64Array(N);
+  for (let i = 0; i < N; i++) win[i] = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / (N - 1));
+  const starts: number[] = [];
+  for (let s = 0; s + N <= x.length; s += H) starts.push(s);
+  const specs: { re: Float64Array; im: Float64Array; energy: number }[] = starts.map((s) => {
+    const re = new Float64Array(N);
+    const im = new Float64Array(N);
+    let energy = 0;
+    for (let i = 0; i < N; i++) {
+      re[i] = x[s + i] * win[i];
+      energy += re[i] * re[i];
     }
     fft(re, im, false);
-    for (let k = 0; k < FFT; k++) {
-      const bin = k <= FFT / 2 ? k : FFT - k;
+    return { re, im, energy };
+  });
+  const order = specs.map((_, i) => i).sort((a, b) => specs[a].energy - specs[b].energy);
+  const quiet = order.slice(0, Math.max(3, Math.floor(specs.length / 5)));
+  const noise = new Float64Array(N / 2 + 1);
+  for (let k = 0; k <= N / 2; k++) {
+    const mags = quiet
+      .map((i) => Math.hypot(specs[i].re[k], specs[i].im[k]))
+      .sort((a, b) => a - b);
+    noise[k] = mags[Math.floor(mags.length / 2)];
+  }
+  const out = new Float32Array(x.length + N);
+  const norm = new Float32Array(x.length + N);
+  specs.forEach((sp, idx) => {
+    const re = Float64Array.from(sp.re);
+    const im = Float64Array.from(sp.im);
+    for (let k = 0; k < N; k++) {
+      const bin = k <= N / 2 ? k : N - k;
       const mag = Math.hypot(re[k], im[k]);
       if (mag > 0) {
-        const clean = Math.max(mag - alpha * noiseMag[bin], beta * mag);
-        const g = clean / mag;
-        re[k] *= g;
-        im[k] *= g;
+        const gain = Math.min(1, Math.max(1 - (1.6 * noise[bin]) / mag, 0.03));
+        re[k] *= gain;
+        im[k] *= gain;
       }
     }
     fft(re, im, true);
-    for (let i = 0; i < FFT; i++) {
-      out[start + i] += re[i] * win[i];
-      norm[start + i] += win[i] * win[i];
+    const s = starts[idx];
+    for (let i = 0; i < N; i++) {
+      out[s + i] += re[i] * win[i];
+      norm[s + i] += win[i] * win[i];
     }
-  }
+  });
   const result = new Float32Array(x.length);
+  for (let i = 0; i < x.length; i++) result[i] = norm[i] > 1e-6 ? out[i] / norm[i] : 0;
+  // Gentle edge gate: 400-sample moving envelope, fade below speech.
+  const W = 400;
+  const env = new Float32Array(x.length);
+  let acc = 0;
   for (let i = 0; i < x.length; i++) {
-    result[i] = norm[i] > 1e-6 ? out[i] / norm[i] : 0;
+    acc += Math.abs(result[i]);
+    if (i >= W) acc -= Math.abs(result[i - W]);
+    env[i] = acc / Math.min(i + 1, W);
+  }
+  for (let i = 0; i < x.length; i++) {
+    const gate = Math.min(1, Math.max(0, (env[i] - 0.004) / 0.01));
+    result[i] *= gate;
   }
   return result;
 }
-
-function noiseProfile(x: Float32Array, speech: boolean[]): Float64Array {
-  // Mean magnitude spectrum of non-speech frames; falls back to the
-  // quietest 20% of frames when VAD found speech everywhere.
-  const win = new Float64Array(FFT);
-  for (let i = 0; i < FFT; i++) win[i] = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / (FFT - 1));
-  const mag = new Float64Array(FFT / 2 + 1);
-  let count = 0;
-  const addFrame = (start: number) => {
-    const re = new Float64Array(FFT);
-    const im = new Float64Array(FFT);
-    for (let i = 0; i < FFT; i++) re[i] = (start + i < x.length ? x[start + i] : 0) * win[i];
-    fft(re, im, false);
-    for (let k = 0; k <= FFT / 2; k++) mag[k] += Math.hypot(re[k], im[k]);
-    count++;
-  };
-  for (let start = 0; start + FFT <= x.length; start += HOP) {
-    const f = Math.floor(start / FRAME);
-    if (!speech[f] && !speech[f + 1]) addFrame(start);
-  }
-  if (count === 0) {
-    const rms = frameRms(x);
-    const order = Array.from(rms.keys()).sort((a, b) => rms[a] - rms[b]);
-    for (const f of order.slice(0, Math.max(1, Math.floor(order.length * 0.2)))) {
-      addFrame(Math.min(f * FRAME, Math.max(0, x.length - FFT)));
-    }
-  }
-  for (let k = 0; k < mag.length; k++) mag[k] /= Math.max(count, 1);
-  return mag;
-}
-
 
 type Island = { startF: number; endF: number; meanRms: number; meanZcr: number };
 
@@ -454,7 +461,13 @@ function expandIsland(
   return { ...isl, startF, endF };
 }
 
-export function cleanAudio(input: Float32Array, units: string[] = []): CleanResult {
+export type NoiseMode = 'chat' | 'auto' | 'always' | 'never' | 'gentle';
+
+export function cleanAudio(
+  input: Float32Array,
+  units: string[] = [],
+  opts: { noiseMode?: NoiseMode } = {},
+): CleanResult {
   const originalSeconds = input.length / SR;
   let peak = 0;
   let clipped = 0;
@@ -530,7 +543,8 @@ export function cleanAudio(input: Float32Array, units: string[] = []): CleanResu
   // deep analysis 2026-12-27 showed subtraction+gate eating fricative
   // and nasal onsets in clean audio (Tiago's measure raw heard almost
   // right, cleaned heard /baɪaɪʃoʊ/). Clean environment -> bypass.
-  const cleaningApplied = snrDb < 15;
+  const noiseMode = opts.noiseMode ?? 'chat';
+  const cleaningApplied = noiseMode !== 'never';
   const quality: AudioQuality = {
     snrDb,
     peak,
@@ -571,19 +585,10 @@ export function cleanAudio(input: Float32Array, units: string[] = []): CleanResu
   // Clean only when the room is noisy: spectral subtraction with the
   // silence noise profile, then a gentle gate on non-speech frames.
   // In a clean room this only eats low-energy fricative/nasal onsets.
-  let cleaned = hp;
-  if (cleaningApplied) {
-    cleaned = spectralSubtract(hp, noiseProfile(hp, speech));
-    const crms = frameRms(cleaned);
-    let gain = 1;
-    for (let f = 0; f < crms.length; f++) {
-      const target = speech[f]
-        ? 1
-        : Math.min(1, Math.max(0.08, (crms[f] - noiseRms * 1.5) / Math.max(crms[f], 1e-6)));
-      gain += (target - gain) * 0.35; // smooth, no pumping clicks
-      for (let i = 0; i < FRAME; i++) cleaned[f * FRAME + i] *= gain;
-    }
-  }
+  // Chat-approved denoise layer, always applied before analysis
+  // (Tiago approved it by ear on his session audios, 2026-12-27).
+  // Raw export is the original captured file, untouched.
+  const cleaned = cleaningApplied ? denoiseChat(hp) : hp;
   // Slice each candidate island/window, then set recognizer gain.
   // Gain target is corpus level, NOT the ceiling: peak-normalizing to
   // 0.9 fed the fbank (x32768, Kaldi-style) far hotter than training

@@ -141,6 +141,16 @@ export type ScoreResult = {
     deltaFinalNeighbor: number; // target vs best final-only swap (nats)
     bestFinalNeighbor: string;
     minimalPairSuspect: number; // 0/1 for export // high grade, far decode, neighbor ties
+    // Gate v5 (2026-12-27): Tiago said "crise" (Portuguese) for easy
+    // and graded 91 identity 0.99 — the target (izi) is the tail of
+    // the word he said (kɹeɪzi), so every target sound is present
+    // and substitution neighbors cannot see the extra onset
+    // syllable. deltaExtensionPerToken is target vs best word made
+    // by ADDING a syllable before/after the target; strongly
+    // negative means he said a longer word containing the target.
+    deltaExtensionPerToken: number;
+    bestExtension: string; // extension IPA units, space-joined
+    extraSyllableSuspect: number; // 0/1 for export
     // Spectral whole-word identity (src/spectral.ts): DTW distance
     // of the raw recording against the bundled native reference.
     // -1 when the word has no reference yet (fallback).
@@ -657,6 +667,40 @@ export function scoreWord(
           if (subs[i].ui !== subs[j].ui) consider([subs[i], subs[j]]);
     }
   }
+  // Extension neighbors (gate v5): target with an extra syllable
+  // glued before or after — crise = kɹi + easy-tail, Cheetos =
+  // sheep + os. Substitution neighbors keep the same length and
+  // are blind to this; the free decode is not (crazy heard
+  // /kaɾizi/, 6 tokens vs 3 target), but no feature priced the
+  // extra syllable. Onsets include common clusters (kɹ, tɹ...).
+  let bestExtensionLogP = -Infinity;
+  let bestExtension = '';
+  {
+    const ONSETS = [
+      'p', 't', 'k', 'b', 'd', 'ɡ', 'f', 'v', 's', 'z', 'ʃ', 'tʃ', 'dʒ',
+      'm', 'n', 'l', 'ɹ', 'w', 'h',
+      'kɹ', 'tɹ', 'pɹ', 'bɹ', 'dɹ', 'ɡɹ', 'fɹ', 'kl', 'pl', 'bl', 'ɡl',
+      'st', 'sp', 'sk',
+    ];
+    const VOWELS = ['a', 'e', 'ɪ', 'i', 'ə', 'ʌ', 'o', 'ɛ', 'æ'];
+    const considerExt = (units: string[]) => {
+      const seq = units.flatMap((u) => unitTokens(u));
+      const v = ctcForward(seq, logProbs, frames, vocabSize);
+      if (v > bestExtensionLogP) {
+        bestExtensionLogP = v;
+        bestExtension = units.join(' ');
+      }
+    };
+    for (const onset of ONSETS)
+      for (const vowel of VOWELS) considerExt([onset, vowel, ...word.units]);
+    for (const vowel of VOWELS)
+      for (const coda of ONSETS) considerExt([...word.units, vowel, coda]);
+    // Bare onset/coda without vowel (clipped extra consonant).
+    for (const onset of ONSETS) {
+      considerExt([onset, ...word.units]);
+      considerExt([...word.units, onset]);
+    }
+  }
   // Confusability-weighted edit distance, greedy decode vs target:
   // swapping within a sound class costs less than crossing classes,
   // and a final-token mismatch costs double — the end of the word
@@ -713,6 +757,12 @@ export function scoreWord(
       bestFinalNeighborLogP === -Infinity ? 0 : logPCorrect - bestFinalNeighborLogP,
     bestFinalNeighbor,
     minimalPairSuspect: 0,
+    deltaExtensionPerToken:
+      bestExtensionLogP === -Infinity
+        ? 0
+        : (logPCorrect - bestExtensionLogP) / Math.max(tokens.length, 1),
+    bestExtension,
+    extraSyllableSuspect: 0,
     spectralDistance: spectralDist ?? -1,
     hasReference: spectralDist === null ? 0 : 1,
   };
@@ -733,6 +783,19 @@ export function scoreWord(
     identityFeatures.weightedHeardDistance >= 1.05 &&
     identityFeatures.deltaNeighborPerToken >= -0.35 &&
     bestNeighbor !== ''
+      ? 1
+      : 0;
+  // Extra-syllable suspect (gate v5): free decode has at least 3
+  // more tokens than the target AND an extension word (extra
+  // syllable glued on) explains the audio much better
+  // (deltaExtension <= -1.0/token). Bench 2026-12-27: fires on
+  // crise/easy (6 vs 3 tokens, -1.31) and 6 already-wrong controls,
+  // on zero correct corpus/native/session words (native judge
+  // 8 vs 5 tokens but extension only -0.68). Verdict: wrong —
+  // another word was said, semantic wall stops phoneme grading.
+  identityFeatures.extraSyllableSuspect =
+    identityFeatures.heardTokens >= identityFeatures.targetTokens + 3 &&
+    identityFeatures.deltaExtensionPerToken <= -1.0
       ? 1
       : 0;
   const ceilingFrac =
@@ -773,19 +836,27 @@ export function scoreWord(
   // the dictionary) fall back to sequence identity alone.
   const spectralWrong =
     spectralDist !== null && spectralDist > 0.6 && identity < 0.8;
+  // A near-identical spectral match (<0.20; Tiago's correct words
+  // measure 0.486+) is the reference voice itself — sequence
+  // identity alone must not convict it (native judge, bench v5:
+  // spectral 0.028, identity 0.139 after denoise). Borderline, not
+  // wrong. Extra-syllable suspect still convicts regardless.
+  const spectralStrong = spectralDist !== null && spectralDist < 0.2;
   const spectralBorderline =
     spectralDist !== null && spectralDist > 0.59 && identity < 0.8;
   const identityVerdict: IdentityVerdict =
-    identity < 0.15 ||
-    spectralWrong ||
-    (overallRaw <= 0.58 &&
-      identityFeatures.heardDistance >= 0.8 &&
-      identity < 0.8) ||
+    identityFeatures.extraSyllableSuspect === 1 ||
+    (!spectralStrong &&
+      (identity < 0.15 ||
+        spectralWrong ||
+        (overallRaw <= 0.58 &&
+          identityFeatures.heardDistance >= 0.8 &&
+          identity < 0.8) ||
     // Another common word explains the audio far better than the
     // target and the phoneme grade is low: it was that other word
     // (bench v4: water said, together asked, raw 45, deltaAlt
     // -0.49; no correct corpus/native word graded under 61 raw).
-    (overallRaw <= 0.58 && identityFeatures.deltaAltPerFrame < -0.35)
+        (overallRaw <= 0.58 && identityFeatures.deltaAltPerFrame < -0.35)))
       ? 'wrong'
       : identity < 0.28 ||
           identityFeatures.minimalPairSuspect === 1 ||
