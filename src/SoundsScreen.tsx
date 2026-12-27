@@ -159,8 +159,10 @@ export default function SoundsScreen() {
       setAudioDiag(diag);
       await markStep(diag);
       if (audio.seconds < 0.3) throw new Error('short');
-      const { logProbs, frames, vocabSize, quality, trimmedSeconds, segment, raw16k, cleanedSamples } =
-        await recognize(audio.samples, audio.sampleRate, setStepText, word);
+      const {
+        logProbs, frames, vocabSize, quality, trimmedSeconds, segment,
+        raw16k, cleanedSamples, spectralDistance,
+      } = await recognize(audio.samples, audio.sampleRate, setStepText, word);
       setAudioDiag(
         `${diag} · segments ${segment.count} · chosen ${segment.chosenSeconds.toFixed(1)}s ` +
           `(expected ${segment.expectedFastMs}–${segment.expectedSlowMs} ms, ` +
@@ -169,7 +171,9 @@ export default function SoundsScreen() {
       );
       await markStep('Scoring sounds…');
       setStepText('Scoring sounds…');
-      const scored = scoreWord(word, logProbs, frames, vocabSize);
+      // Identity first, phonemes second (Tiago): scoreWord decides
+      // the whole-word verdict before any phoneme grade is valid.
+      const scored = scoreWord(word, logProbs, frames, vocabSize, spectralDistance);
       if (!scored.units.length) throw new Error('No sounds scored');
       await markStep('Showing grade…');
       setStepText('Showing grade…');
@@ -190,6 +194,8 @@ export default function SoundsScreen() {
         identity: scored.identity,
         identityVerdict: scored.identityVerdict,
         identityFeatures: scored.identityFeatures,
+        spectralDistance,
+        hasReference: spectralDistance !== null,
         heard: scored.heard,
         units: scored.units.map((u) => ({
           unit: u.unit,
@@ -572,7 +578,17 @@ export default function SoundsScreen() {
               I didn't hear you. Tap the microphone and say the word out loud.
             </Text>
           )}
-          {result && result.heard && weakest && (
+          {/* Identity first (Tiago): whole word before phonemes.
+              Wrong word = no phoneme grade presented as valid —
+              grade and bars hidden, tutor asks for the word again.
+              Borderline = capped grade, bars greyed, ask to repeat.
+              Only a passed identity earns sound-by-sound bars. */}
+          {result && result.heard && result.identityVerdict === 'wrong' && (
+            <Text style={[styles.body, styles.center]}>
+              {`I didn't understand — that wasn't the word.\nListen, then say “${word.text}” again.`}
+            </Text>
+          )}
+          {result && result.heard && weakest && result.identityVerdict !== 'wrong' && (
             <>
               <Text style={[styles.grade, styles.center]}>
                 {Math.round(result.overall * 100)}
@@ -581,8 +597,14 @@ export default function SoundsScreen() {
               <View style={styles.bars}>
                 {result.units.map((u, i) => {
                   const pct = Math.round(u.score * 100);
-                  const barColor =
-                    u.color === 'good' ? '#43ffa1' : u.color === 'mid' ? '#ffd166' : '#ff5d8f';
+                  const grey = result.identityVerdict === 'borderline';
+                  const barColor = grey
+                    ? '#5a6b7d'
+                    : u.color === 'good'
+                      ? '#43ffa1'
+                      : u.color === 'mid'
+                        ? '#ffd166'
+                        : '#ff5d8f';
                   return (
                     <View key={i} style={styles.barRow}>
                       <Text style={[styles.barUnit, { color: barColor }]}>{u.unit}</Text>
@@ -591,19 +613,17 @@ export default function SoundsScreen() {
                           style={[styles.barFill, { width: `${pct}%`, backgroundColor: barColor }]}
                         />
                       </View>
-                      <Text style={styles.barScore}>{pct}</Text>
+                      <Text style={styles.barScore}>{grey ? '—' : pct}</Text>
                     </View>
                   );
                 })}
               </View>
               <Text style={[styles.body, styles.center]}>
-                {result.identityVerdict === 'wrong'
-                  ? "That wasn't the word — listen and try again."
-                  : result.identityVerdict === 'borderline'
-                    ? "I'm not sure that was the word. Listen and try again."
-                    : weakest.color === 'good'
-                      ? 'That sounded clear. Beautiful.'
-                      : `I understood you.\nLet's work on this sound: ${weakest.unit}`}
+                {result.identityVerdict === 'borderline'
+                  ? "I'm not sure that was the word.\nListen and say it again."
+                  : weakest.color === 'good'
+                    ? 'That sounded clear. Beautiful.'
+                    : `I understood you.\nLet's work on this sound: ${weakest.unit}`}
               </Text>
             </>
           )}

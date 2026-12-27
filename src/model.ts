@@ -12,7 +12,7 @@
 import { computeFbank, resampleTo16k } from './fbank';
 import { clearStep, markStep } from './diag';
 import { AudioQuality, SegmentInfo, cleanAudio } from './audioQuality';
-import { scoreWord } from './score';
+import { spectralDistance } from './spectral';
 import type { Word } from './words';
 
 const MODEL_URL =
@@ -81,6 +81,9 @@ export async function recognize(
   // and the exact cleaned segment the recognizer analyzed.
   raw16k: Float32Array;
   cleanedSamples: Float32Array;
+  // Whole-word spectral distance vs the native reference (null =
+  // no reference bundled for this word, sequence identity alone).
+  spectralDistance: number | null;
 }> {
   const step = async (label: string) => {
     onStep?.(label);
@@ -165,33 +168,23 @@ export async function recognize(
     };
   };
 
-  // Segment selection: when several speech islands/windows compete and
-  // the expected word is known, score each candidate with the
-  // recognizer and keep the best match. Talking around the word then
-  // can't poison the grade; the heuristic order breaks near-ties.
+  // Whole-word spectral identity, computed once on the RAW
+  // recording (bench: raw-vs-reference separated truco/think;
+  // cleaned-slice CMVN stats did not). Null without a reference.
+  const spectralDist = word ? spectralDistance(word.text, mono16k) : null;
+  // Segment selection (Tiago, 2026-12-27): the island is where the
+  // word is — chosen by duration fit and energy (audioQuality
+  // heuristic rank), then identity judges THAT island. Never by
+  // phoneme grade: selecting by raw grade was the process error he
+  // named, searching the audio for the slice that most resembled
+  // the target and grading that. Selecting by identity verdict
+  // across candidates proved to be the same harvesting in bench
+  // v4 (Cheetos/sheep escaped to ok 67 through another slice), so
+  // no candidate shopping at all: first island, identity verdict,
+  // phonemes only if identity passes.
   const candidates = cleaned.candidates.length ? cleaned.candidates : [cleaned.samples];
-  let chosenIdx = 0;
-  let best = await runCandidate(candidates[0]);
-  if (word && candidates.length > 1) {
-    // Select by RAW phoneme grade: identity gate caps overall, and
-    // selecting by capped grade lets a wrong word evade the gate by
-    // finding a slice that passes identity. Gate judges the winner.
-    let bestScore = scoreWord(word, best.logProbs, best.frames, best.vocabSize).overallRaw;
-    for (let i = 1; i < candidates.length; i++) {
-      try {
-        const alt = await runCandidate(candidates[i]);
-        const altScore = scoreWord(word, alt.logProbs, alt.frames, alt.vocabSize).overallRaw;
-        // Small prior for heuristic rank: only switch on a clear win.
-        if (altScore > bestScore + 0.03) {
-          best = alt;
-          bestScore = altScore;
-          chosenIdx = i;
-        }
-      } catch {
-        // A bad candidate must not kill a good first result.
-      }
-    }
-  }
+  const chosenIdx = 0;
+  const best = await runCandidate(candidates[0]);
   await step('Analysis done');
   await clearStep();
   const segment: SegmentInfo = {
@@ -212,6 +205,7 @@ export async function recognize(
     segment,
     raw16k: mono16k,
     cleanedSamples: candidates[chosenIdx],
+    spectralDistance: spectralDist,
   };
 }
 

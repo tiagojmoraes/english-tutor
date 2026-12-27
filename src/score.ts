@@ -111,7 +111,8 @@ export type ScoreResult = {
   // Word-identity gate (2026-12-27): Tiago said "texugo" for target
   // together and got 50 — phoneme harvesting graded a different word.
   // Identity is a logistic over sequence evidence (see scoreWord);
-  // 'wrong' caps overall at 25, 'borderline' at 45. Bars stay shown.
+  // 'wrong' caps overall at 25, 'borderline' at 35. Identity first:
+  // on wrong/borderline the screen hides/greys the phoneme bars.
   identity: number; // 0..1, calibrated on corpus20 + native controls
   identityVerdict: IdentityVerdict;
   identityFeatures: {
@@ -140,6 +141,11 @@ export type ScoreResult = {
     deltaFinalNeighbor: number; // target vs best final-only swap (nats)
     bestFinalNeighbor: string;
     minimalPairSuspect: number; // 0/1 for export // high grade, far decode, neighbor ties
+    // Spectral whole-word identity (src/spectral.ts): DTW distance
+    // of the raw recording against the bundled native reference.
+    // -1 when the word has no reference yet (fallback).
+    spectralDistance: number;
+    hasReference: number; // 0/1
   };
 };
 
@@ -207,6 +213,11 @@ export function scoreWord(
   logProbsIn: Float32Array,
   framesIn: number,
   vocabSize: number,
+  // Whole-word spectral distance vs the native reference, computed
+  // by the caller on the raw recording (src/spectral.ts). Null when
+  // the word has no bundled reference — identity then rests on the
+  // sequence features alone.
+  spectralDist: number | null = null,
 ): ScoreResult {
   // Hard bounds: Viterbi allocates per frame; a bogus frame count must
   // never hang/OOM the return path. One word is at most ~20s of frames.
@@ -525,7 +536,7 @@ export function scoreWord(
   // penalized, capped so a clear correct word survives), and the
   // texugo rule widened (raw <=58 with heard distance >=0.8 is
   // another word; no correct corpus word graded under 62 raw).
-  // Caps: wrong <=25, borderline <=45.
+  // Caps: wrong <=25, borderline <=35 (see verdict below).
   const heard = greedyDecode(logProbs, frames, vocabSize);
   const heardTokens: number[] = [];
   {
@@ -702,6 +713,8 @@ export function scoreWord(
       bestFinalNeighborLogP === -Infinity ? 0 : logPCorrect - bestFinalNeighborLogP,
     bestFinalNeighbor,
     minimalPairSuspect: 0,
+    spectralDistance: spectralDist ?? -1,
+    hasReference: spectralDist === null ? 0 : 1,
   };
   // Minimal-pair suspicion (gate v3): a HIGH phoneme grade harvested
   // while the free decode is far from the target (confusability-
@@ -740,23 +753,53 @@ export function scoreWord(
     durationPenalty +
     0.65;
   const identity = 1 / (1 + Math.exp(-z));
+  // Process inversion (Tiago, 2026-12-27): two analyses — whole
+  // word first (semantic identity: is this the word that was
+  // asked?), phoneme analysis only if identity passes. The verdict
+  // below is therefore decided BEFORE any phoneme grade is
+  // presented as valid; the screen hides/greys the bars on
+  // wrong/borderline and the tutor asks for the word again.
+  //
+  // Spectral evidence joins the sequence features here. Bench
+  // 2026-12-27, this pipeline (raw recording vs native reference
+  // segment): Tiago's 20 correct words 0.486-0.585, "truco" for
+  // think 0.626, "Cheetos" for sheep 0.518 (spectral passes it;
+  // the minimal-pair suspect above is what blocks it), texugo
+  // proxy ~0.55 (sequence gate blocks it). So spectral distance
+  // alone is supporting evidence, never sole judge: >0.60 only
+  // convicts when sequence identity is also weak (<0.8), which
+  // keeps a correct word in a different voice/microphone from
+  // being barred by timbre. Words without a reference (most of
+  // the dictionary) fall back to sequence identity alone.
+  const spectralWrong =
+    spectralDist !== null && spectralDist > 0.6 && identity < 0.8;
+  const spectralBorderline =
+    spectralDist !== null && spectralDist > 0.59 && identity < 0.8;
   const identityVerdict: IdentityVerdict =
     identity < 0.15 ||
+    spectralWrong ||
     (overallRaw <= 0.58 &&
       identityFeatures.heardDistance >= 0.8 &&
-      identity < 0.8)
+      identity < 0.8) ||
+    // Another common word explains the audio far better than the
+    // target and the phoneme grade is low: it was that other word
+    // (bench v4: water said, together asked, raw 45, deltaAlt
+    // -0.49; no correct corpus/native word graded under 61 raw).
+    (overallRaw <= 0.58 && identityFeatures.deltaAltPerFrame < -0.35)
       ? 'wrong'
-      : identity < 0.28 || identityFeatures.minimalPairSuspect === 1
+      : identity < 0.28 ||
+          identityFeatures.minimalPairSuspect === 1 ||
+          spectralBorderline
         ? 'borderline'
         : 'ok';
+  // Caps: wrong <=25 ("I didn't understand — say it again"),
+  // borderline <=35 (ask to repeat; identity not proven).
   const overall =
     identityVerdict === 'wrong'
       ? Math.min(overallRaw, 0.25)
-      : identityFeatures.minimalPairSuspect === 1
+      : identityVerdict === 'borderline'
         ? Math.min(overallRaw, 0.35)
-        : identityVerdict === 'borderline'
-          ? Math.min(overallRaw, 0.45)
-          : overallRaw;
+        : overallRaw;
   return {
     units: unitScores,
     heard,

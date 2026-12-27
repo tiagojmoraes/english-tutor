@@ -79,6 +79,8 @@ export type AnalysisReport = {
   identity?: number | null; // word-identity gate 0..1
   identityVerdict?: string | null; // ok | borderline | wrong
   identityFeatures?: Record<string, number | string> | null;
+  spectralDistance?: number | null; // whole-word DTW vs native reference
+  hasReference?: boolean; // bundled native reference exists for this word
   heard: string | null;
   units: {
     unit: string;
