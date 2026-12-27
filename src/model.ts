@@ -109,7 +109,7 @@ export async function recognize(
   // VAD trim, spectral subtraction from the silence noise profile, gate,
   // peak normalize, quality verdict. Bad audio is refused with a tutor
   // message instead of grading garbage. No CMVN (verified unnecessary).
-  const cleaned = cleanAudio(mono16k, word?.units.length ?? 3);
+  const cleaned = cleanAudio(mono16k, word?.units ?? []);
   const { quality } = cleaned;
   if (quality.bad) {
     const why =
@@ -195,6 +195,7 @@ export async function recognize(
     ...cleaned.segment,
     chosenSeconds: cleaned.segment.candidateSeconds[chosenIdx] ?? cleaned.trimmedSeconds,
     chosenStartSeconds: cleaned.segment.candidateStartsSeconds[chosenIdx] ?? 0,
+    chosenMs: Math.round((cleaned.segment.candidateSeconds[chosenIdx] ?? cleaned.trimmedSeconds) * 1000),
     onsetMs: cleaned.segment.candidateOnsetMs[chosenIdx] ?? cleaned.segment.onsetMs,
     offsetMs: cleaned.segment.candidateOffsetMs[chosenIdx] ?? cleaned.segment.offsetMs,
   };

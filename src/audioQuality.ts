@@ -21,6 +21,10 @@ export type SegmentInfo = {
   chosenSeconds: number; // chosen island/window, incl. 100 ms context
   chosenStartSeconds: number;
   expectedSeconds: number;
+  expectedMs: number;
+  expectedFastMs: number;
+  expectedSlowMs: number;
+  chosenMs: number;
   candidateSeconds: number[];
   candidateStartsSeconds: number[];
   onsetMs: number; // chosen segment onset in raw recording
@@ -242,11 +246,19 @@ function detectSpeech(
           b > 0 &&
           f - b < 35 &&
           (rms[b - 1] > offsetThresh ||
-            (zcr[b - 1] > 0.28 && rms[b - 1] > noiseRms * 1.3))
+            (zcr[b - 1] > 0.28 && rms[b - 1] > noiseRms * 1.3) ||
+            // Nasal/voiced murmur (m n ŋ w l ɹ): low-energy,
+            // periodic (low ZCR) frames before the vowel — Tiago's
+            // "music" m scored 0 because this onset was eaten.
+            (zcr[b - 1] < 0.18 && rms[b - 1] > noiseRms * 1.6))
         ) b--;
         for (let g = b; g <= f; g++) speech[g] = true;
       }
-    } else if (rms[f] > offsetThresh || (zcr[f] > 0.3 && rms[f] > noiseRms * 1.5)) {
+    } else if (
+      rms[f] > offsetThresh ||
+      (zcr[f] > 0.3 && rms[f] > noiseRms * 1.5) ||
+      (zcr[f] < 0.18 && rms[f] > noiseRms * 1.8)
+    ) {
       speech[f] = true;
       lastActive = f;
       below = 0;
@@ -255,8 +267,7 @@ function detectSpeech(
       if (below > 25) {
         // 250 ms hangover elapsed: word ended at lastActive; keep a
         // 100 ms tail for final consonant release.
-        for (let g = lastActive + 1; g <= Math.min(rms.length - 1, lastActive + 10); g++)
-          speech[g] = true;
+        for (let g = lastActive + 11; g < f; g++) speech[g] = false;
         active = false;
         below = 0;
       } else {
@@ -267,9 +278,41 @@ function detectSpeech(
   return { speech, onsetThresh, offsetThresh };
 }
 
-function expectedWordSeconds(units: number): number {
-  // One spoken word: ~0.28 s base + ~0.13 s per sound, bounded.
-  return Math.min(1.7, Math.max(0.4, 0.28 + 0.13 * Math.max(units, 1)));
+// Expected speaking-time model (Tiago, 2026-12-27): estimate how long
+// the person will take from the phoneme units themselves, per sound
+// class, with a fast/slow range — never a fixed cut. Phrases scale by
+// summing units plus a gap per word boundary ('|' unit or spaces in
+// the unit list), so the same prior works word -> phrase.
+export type ExpectedDuration = { expectedMs: number; fastMs: number; slowMs: number };
+
+const DIPHTHONGS = new Set(['aɪ', 'aʊ', 'ɔɪ', 'eɪ', 'oʊ']);
+const VOWELS = new Set(['i', 'ɪ', 'e', 'ɛ', 'æ', 'a', 'ɑ', 'ɔ', 'o', 'ʊ', 'u', 'ʌ', 'ɝ', 'ɚ']);
+const FRICATIVES = new Set(['f', 'v', 'θ', 'ð', 's', 'z', 'ʃ', 'ʒ', 'h']);
+const AFFRICATES = new Set(['tʃ', 'dʒ']);
+const NASALS = new Set(['m', 'n', 'ŋ']);
+const STOPS = new Set(['p', 'b', 't', 'd', 'k', 'ɡ', 'g']);
+const APPROXIMANTS = new Set(['w', 'j', 'l', 'ɹ', 'r']);
+
+export function estimateExpectedDuration(units: string[]): ExpectedDuration {
+  let ms = 0;
+  for (const u of units) {
+    if (u === '|' || u === ' ') ms += 120; // word gap in a phrase
+    else if (DIPHTHONGS.has(u)) ms += 170;
+    else if (u === 'ə') ms += 70;
+    else if (VOWELS.has(u)) ms += 115;
+    else if (FRICATIVES.has(u)) ms += 135;
+    else if (AFFRICATES.has(u)) ms += 155;
+    else if (NASALS.has(u)) ms += 95;
+    else if (STOPS.has(u)) ms += 75;
+    else if (APPROXIMANTS.has(u)) ms += 85;
+    else ms += 100;
+  }
+  if (ms <= 0) ms = 450;
+  return {
+    expectedMs: Math.round(ms),
+    fastMs: Math.round(ms * 0.62),
+    slowMs: Math.round(ms * 1.65),
+  };
 }
 
 function speechIslands(speech: boolean[], rms: Float32Array, zcr: Float32Array): Island[] {
@@ -308,7 +351,7 @@ function speechIslands(speech: boolean[], rms: Float32Array, zcr: Float32Array):
     if (
       prev &&
       isl.startF - prev.endF <= 30 &&
-      (prev.meanZcr > 0.3 || isl.meanZcr > 0.3)
+      (prev.meanZcr > 0.3 || isl.meanZcr > 0.3 || prev.meanZcr < 0.18 || isl.meanZcr < 0.18)
     ) {
       const len = isl.endF - prev.startF;
       prev.meanRms =
@@ -331,16 +374,23 @@ function speechIslands(speech: boolean[], rms: Float32Array, zcr: Float32Array):
   return real.length ? real : merged;
 }
 
-function rankIslands(islands: Island[], expectedSec: number): Island[] {
+function rankIslands(islands: Island[], expected: ExpectedDuration): Island[] {
   const maxRms = Math.max(...islands.map((i) => i.meanRms), 1e-6);
   const totalF = Math.max(...islands.map((i) => i.endF), 1);
   return islands
     .map((isl) => {
-      const dur = (isl.endF - isl.startF) / 100; // 10 ms frames
-      // Duration closeness dominates; energy next; slight preference
-      // for the later island (people often talk, then say the word).
+      const durMs = (isl.endF - isl.startF) * 10;
+      // Duration prior: no penalty inside the fast–slow range the
+      // phonemes predict, log penalty outside it. Energy next; slight
+      // preference for the later island (talk first, then the word).
+      const durPenalty =
+        durMs < expected.fastMs
+          ? Math.log(expected.fastMs / Math.max(durMs, 1))
+          : durMs > expected.slowMs
+            ? Math.log(durMs / expected.slowMs)
+            : 0;
       const score =
-        -Math.abs(Math.log(dur / expectedSec)) * 2 +
+        -durPenalty * 2.5 +
         (isl.meanRms / maxRms) * 0.7 +
         (isl.startF / totalF) * 0.15 -
         (isl.meanZcr > 0.42 && isl.meanRms < maxRms * 0.35 ? 0.9 : 0); // breath-like
@@ -403,7 +453,7 @@ function expandIsland(
   return { ...isl, startF, endF };
 }
 
-export function cleanAudio(input: Float32Array, expectedUnits = 3): CleanResult {
+export function cleanAudio(input: Float32Array, units: string[] = []): CleanResult {
   const originalSeconds = input.length / SR;
   let peak = 0;
   let clipped = 0;
@@ -427,18 +477,19 @@ export function cleanAudio(input: Float32Array, expectedUnits = 3): CleanResult 
   // analyzed whole and alignment died. Now only the island that best
   // matches the expected word duration is analyzed (+100 ms context),
   // with up to 4 candidates for recognizer scoring in model.ts.
-  const expectedSec = expectedWordSeconds(expectedUnits);
+  const expected = estimateExpectedDuration(units);
+  const expectedSec = expected.expectedMs / 1000;
   const islands = speechIslands(rawSpeech, rms, zcr);
-  const ranked = islands.length ? rankIslands(islands, expectedSec) : [];
+  const ranked = islands.length ? rankIslands(islands, expected) : [];
   let candidateIslands: Island[] = [];
   if (ranked.length) {
     const bestDur = (ranked[0].endF - ranked[0].startF) / 100;
-    if (islands.length === 1 && bestDur > expectedSec * 1.9 + 0.35) {
+    if (islands.length === 1 && bestDur * 1000 > expected.slowMs * 1.35 + 250) {
       candidateIslands = longIslandWindows(ranked[0], rms, expectedSec);
     } else {
       candidateIslands = ranked.slice(0, 4);
       // A long top candidate among several islands also gets windowed.
-      if (bestDur > expectedSec * 1.9 + 0.35) {
+      if (bestDur * 1000 > expected.slowMs * 1.35 + 250) {
         candidateIslands = [
           ...longIslandWindows(ranked[0], rms, expectedSec).slice(0, 3),
           ...ranked.slice(1, 2),
@@ -493,6 +544,10 @@ export function cleanAudio(input: Float32Array, expectedUnits = 3): CleanResult 
         chosenSeconds: originalSeconds,
         chosenStartSeconds: 0,
         expectedSeconds: expectedSec,
+        expectedMs: expected.expectedMs,
+        expectedFastMs: expected.fastMs,
+        expectedSlowMs: expected.slowMs,
+        chosenMs: Math.round(originalSeconds * 1000),
         candidateSeconds: [originalSeconds],
         candidateStartsSeconds: [0],
         onsetMs: 0,
@@ -543,6 +598,10 @@ export function cleanAudio(input: Float32Array, expectedUnits = 3): CleanResult 
       chosenSeconds: chosen.length / SR,
       chosenStartSeconds: Math.max(0, candidateIslands[0].startF * FRAME - pad) / SR,
       expectedSeconds: expectedSec,
+      expectedMs: expected.expectedMs,
+      expectedFastMs: expected.fastMs,
+      expectedSlowMs: expected.slowMs,
+      chosenMs: Math.round((chosen.length / SR) * 1000),
       candidateSeconds: candidates.map((c) => c.length / SR),
       candidateStartsSeconds: candidateIslands.map(
         (isl) => Math.max(0, isl.startF * FRAME - pad) / SR,

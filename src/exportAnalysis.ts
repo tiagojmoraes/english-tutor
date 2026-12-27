@@ -20,7 +20,7 @@ const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 
 export function bytesToBase64(bytes: Uint8Array): string {
   let out = '';
-  const CHUNK = 0x8000;
+  const CHUNK = 0x7ffe; // multiple of 3: no '=' padding mid-string (truncated exports at 32 KB)
   for (let i = 0; i < bytes.length; i += CHUNK) {
     const slice = bytes.subarray(i, i + CHUNK);
     let s = '';
@@ -96,6 +96,10 @@ export type AnalysisReport = {
     chosenSeconds: number | null;
     chosenStartSeconds: number | null;
     expectedSeconds: number | null;
+    expectedMs: number | null;
+    expectedFastMs: number | null;
+    expectedSlowMs: number | null;
+    chosenMs: number | null;
     candidateSeconds: number[] | null;
     onsetMs: number | null;
     offsetMs: number | null;
