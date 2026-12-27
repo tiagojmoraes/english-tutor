@@ -20,7 +20,7 @@ import { VOCAB, Word, unitTokens } from './words';
 // Accepted native/learner variants per unit (partial credit, -1 nat).
 const VARIANTS: Record<string, string[]> = {
   'ʊ': ['o', 'u'], 'ə': ['a', 'ʌ'], 't': ['ɾ', 'd'], 'ɹ': ['r'],
-  'ɚ': ['ə'], 'ɝ': ['ɜ'], 'ɪ': ['i'], 'ɛ': ['e'], 'ɔ': ['o', 'ɑ'],
+  'ɚ': ['ə', 'ɹ'], 'ɝ': ['ɚ', 'ə'], 'ɪ': ['i'], 'ɛ': ['e'], 'ɔ': ['o', 'ɑ'],
   'æ': ['ɛ'], 'ð': ['d'], 'θ': ['t'], 'ŋ': ['n'], 'ɑ': ['ɔ'],
   'ʌ': ['a', 'ə'], 'eɪ': ['e'], 'oʊ': ['o'], 'aɪ': ['a'], 'aʊ': ['a'],
   'w': ['ʊ'], 'd': ['ɾ'],
@@ -58,19 +58,31 @@ export function calibrationCenter(unit: string, pos: Position): number {
     // in wrong-word controls if given the same allowance.
     if (unit === 'ʃ' || unit === 'θ' || unit === 'ð' || unit === 'ʒ') offset = -2.4;
     else if (FRICATIVE.has(unit)) offset = -1.2;
-    else if (AFFRICATE.has(unit)) offset = -1.4;
+    else if (AFFRICATE.has(unit)) offset = -2.0;
     else if (NASAL.has(unit)) offset = -0.9;
+    else if (unit === 'ɹ') offset = -1.2;
     else if (APPROX.has(unit)) offset = -0.7;
     else if (STOP.has(unit)) offset = -0.4;
     else offset = -0.6; // onset vowel
   } else if (pos === 'final') {
-    if (STOP.has(unit)) offset = -1.2;
-    else if (FRICATIVE.has(unit) || AFFRICATE.has(unit)) offset = -0.7;
-    else if (NASAL.has(unit)) offset = -0.5;
+    if (STOP.has(unit)) offset = -1.5;
+    else if (AFFRICATE.has(unit)) offset = -1.4;
+    else if (unit === 'ɚ') offset = -1.2;
+    else if (FRICATIVE.has(unit)) offset = -0.7;
+    else if (NASAL.has(unit)) offset = -1.0;
     else offset = -0.3;
   } else {
-    if (FRICATIVE.has(unit) || AFFRICATE.has(unit)) offset = -0.5;
-    else if (unit === 'ə' || unit === 'ɚ' || unit === 'ɝ') offset = -0.6;
+    // Corpus20 (2026-12-27): native US hits the same ceiling as
+    // Tiago on medial ɝ (church native 32), æ (cat native 29) and
+    // ɪ (ship/sit/sing natives 56-59) — model ceiling, not error.
+    if (unit === 'ɝ') offset = -1.8;
+    else if (unit === 'æ') offset = -1.2;
+    else if (unit === 'ɪ') offset = -0.9;
+    else if (unit === 'ʒ') offset = -1.0;
+    else if (unit === 'ŋ') offset = -0.8;
+    else if (unit === 'ɛ') offset = -0.7;
+    else if (FRICATIVE.has(unit) || AFFRICATE.has(unit)) offset = -0.5;
+    else if (unit === 'ə' || unit === 'ɚ') offset = -0.6;
   }
   return -3.5 + offset;
 }
@@ -404,9 +416,15 @@ export function scoreWord(
     // by the same ceiling logic as the GOP calibration.
     const evShift =
       pos === 'onset' && (unit === 'ʃ' || unit === 'θ' || unit === 'ð' || unit === 'ʒ') ? 3.0
-      : pos === 'onset' && (FRICATIVE.has(unit) || AFFRICATE.has(unit)) ? 1.5
+      : pos === 'onset' && AFFRICATE.has(unit) ? 2.0
+      : pos === 'onset' && FRICATIVE.has(unit) ? 1.5
       : pos === 'onset' ? 1.0
-      : pos === 'final' && STOP.has(unit) ? 1.5
+      : pos === 'final' && (STOP.has(unit) || AFFRICATE.has(unit)) ? 2.0
+      : pos === 'final' && unit === 'ɚ' ? 1.5
+      : pos === 'final' && NASAL.has(unit) ? 1.5
+      : pos === 'medial' && unit === 'ɝ' ? 2.5
+      : pos === 'medial' && unit === 'æ' ? 1.0
+      : pos === 'medial' && unit === 'ɪ' ? 1.0
       : FRICATIVE.has(unit) || AFFRICATE.has(unit) ? 1.0
       : 0;
     const dropGrade = 1 / (1 + Math.exp(-(ev.drop + evShift - 1.5) / 2.5));
