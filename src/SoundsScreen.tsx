@@ -642,7 +642,7 @@ export default function SoundsScreen() {
                 }).join(' · ')}
               </Text>
               <Pressable style={styles.exportBtn} onPress={() => void exportProof()}>
-                <Text style={styles.exportText}>💾 Save proof test to Downloads</Text>
+                <Text style={styles.exportText}>⬇️ Save proof test to Downloads</Text>
               </Pressable>
               <Pressable style={styles.secondary} onPress={exitProof}>
                 <Text style={styles.secondaryText}>Back to practice</Text>
@@ -677,7 +677,7 @@ export default function SoundsScreen() {
               disabled={phase === 'scoring'}
               onPress={() => void exportAnalysis()}
             >
-              <Text style={styles.exportText}>💾 Save analysis to Downloads</Text>
+              <Text style={styles.exportText}>⬇️ Save analysis to Downloads</Text>
             </Pressable>
           )}
           {!!exportMsg && (
