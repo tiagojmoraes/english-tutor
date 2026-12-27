@@ -26,7 +26,14 @@ export function gradeFromGop(gop: number): number {
   return 1 / (1 + Math.exp(-(gop + 3.5) / 1.2));
 }
 
-export type UnitScore = { unit: string; score: number; color: 'good' | 'mid' | 'work' };
+export type UnitScore = {
+  unit: string;
+  score: number;
+  color: 'good' | 'mid' | 'work';
+  gop: number; // peak log-prob before logistic grade (debug export)
+  startMs: number | null; // aligned span, 10 ms model frames
+  endMs: number | null;
+};
 export type ScoreResult = {
   units: UnitScore[];
   heard: string;
@@ -147,7 +154,8 @@ export function scoreWord(
   };
   const unitScores: UnitScore[] = word.units.map((unit, ui) => {
     const ts = spans.get(ui);
-    if (!ts?.length) return { unit, score: gradeFromGop(-12), color: 'work' as const };
+    if (!ts?.length)
+      return { unit, score: gradeFromGop(-12), color: 'work' as const, gop: -12, startMs: null, endMs: null };
     const lo = Math.max(0, Math.min(...ts) - 2);
     const hi = Math.min(frames, Math.max(...ts) + 3);
     let gop = peakIn(unit, lo, hi);
@@ -156,7 +164,14 @@ export function scoreWord(
     }
     const score = gradeFromGop(gop);
     const color = score >= 0.65 ? 'good' : score >= 0.35 ? 'mid' : 'work';
-    return { unit, score, color };
+    return {
+      unit,
+      score,
+      color,
+      gop,
+      startMs: Math.min(...ts) * 10,
+      endMs: (Math.max(...ts) + 1) * 10,
+    };
   });
   // Overall: mean with the weakest unit at half weight — one hard sound
   // shouldn't sink an otherwise clear word, but a wrong word (several

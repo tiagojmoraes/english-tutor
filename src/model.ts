@@ -77,6 +77,10 @@ export async function recognize(
   trimmedSeconds: number;
   originalSeconds: number;
   segment: SegmentInfo;
+  // Debug export artifacts: full recording at 16 kHz before cleaning,
+  // and the exact cleaned segment the recognizer analyzed.
+  raw16k: Float32Array;
+  cleanedSamples: Float32Array;
 }> {
   const step = async (label: string) => {
     onStep?.(label);
@@ -200,6 +204,8 @@ export async function recognize(
     trimmedSeconds: segment.chosenSeconds,
     originalSeconds: cleaned.originalSeconds,
     segment,
+    raw16k: mono16k,
+    cleanedSamples: candidates[chosenIdx],
   };
 }
 

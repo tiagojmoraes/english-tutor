@@ -6,8 +6,15 @@ import { downloadModel, modelReady, recognize, testEngine } from './model';
 import { clearStep, markStep, readLastStep } from './diag';
 import { ScoreResult, scoreWord } from './score';
 import { saveAttempt } from './db';
-import { readCapturedWav, recordingUri } from './audioCapture';
+import { CapturedAudio, readCapturedWav, recordingUri } from './audioCapture';
 import { playPronunciation } from './pronounce';
+import { resampleTo16k } from './fbank';
+import {
+  AnalysisReport,
+  appVersion,
+  encodeWavBase64,
+  shareAnalysis,
+} from './exportAnalysis';
 
 type Phase = 'checking' | 'needModel' | 'downloading' | 'ready' | 'recording' | 'scoring';
 
@@ -32,6 +39,9 @@ export default function SoundsScreen() {
   const fileUriRef = useRef('');
   const [audioDiag, setAudioDiag] = useState('');
   const [listenMsg, setListenMsg] = useState('');
+  const [exportMsg, setExportMsg] = useState('');
+  const [hasExport, setHasExport] = useState(false);
+  const lastReport = useRef<AnalysisReport | null>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [level, setLevel] = useState(0); // live input level 0..1 (peak)
   const [secondsLeft, setSecondsLeft] = useState(4);
@@ -124,10 +134,12 @@ export default function SoundsScreen() {
     setLevel(0);
     setStepText('Got it — analyzing your sounds…');
     setPhase('scoring');
+    let captured: CapturedAudio | null = null;
     try {
       const meta = await stream.stopFileRecordingAsync();
       try { stream.stop(); } catch { /* already stopped */ }
       const audio = await readCapturedWav(meta.uri);
+      captured = audio;
       const diag =
         `audio: ${audio.sampleRate} Hz · ${audio.seconds.toFixed(1)}s · ` +
         `${audio.samples.length} samples · peak ${audio.peak.toFixed(2)} · ` +
@@ -135,7 +147,7 @@ export default function SoundsScreen() {
       setAudioDiag(diag);
       await markStep(diag);
       if (audio.seconds < 0.3) throw new Error('short');
-      const { logProbs, frames, vocabSize, quality, trimmedSeconds, segment } =
+      const { logProbs, frames, vocabSize, quality, trimmedSeconds, segment, raw16k, cleanedSamples } =
         await recognize(audio.samples, audio.sampleRate, setStepText, word);
       setAudioDiag(
         `${diag} · segments ${segment.count} · chosen ${segment.chosenSeconds.toFixed(1)}s ` +
@@ -149,12 +161,100 @@ export default function SoundsScreen() {
       await markStep('Showing grade…');
       setStepText('Showing grade…');
       setResult(scored);
+      // Debug export bundle: raw + cleaned audio, scores with timing,
+      // quality/segment diagnostics — one shareable JSON (Tiago sends
+      // it to the assistant for joint rhythm/pronunciation analysis).
+      lastReport.current = {
+        format: 'english-tutor-analysis',
+        formatVersion: 1,
+        exportedAt: new Date().toISOString(),
+        appVersion: appVersion(),
+        word: word.text,
+        focus: word.focus,
+        ipaUnits: word.units,
+        overallGrade: Math.round(scored.overall * 100),
+        heard: scored.heard,
+        units: scored.units.map((u) => ({
+          unit: u.unit,
+          score: Math.round(u.score * 100),
+          color: u.color,
+          gop: u.gop,
+          startMs: u.startMs,
+          endMs: u.endMs,
+        })),
+        error: null,
+        audio: {
+          captureSampleRate: audio.sampleRate,
+          captureSeconds: audio.seconds,
+          capturePeak: audio.peak,
+          encoding: audio.encoding,
+          buffers: bufferCount.current,
+          bufferBytes: bufferBytes.current,
+          segments: segment.count,
+          chosenSeconds: segment.chosenSeconds,
+          chosenStartSeconds: segment.chosenStartSeconds,
+          expectedSeconds: segment.expectedSeconds,
+          candidateSeconds: segment.candidateSeconds,
+          snrDb: quality.snrDb,
+          qualityPeak: quality.peak,
+          clippingPct: quality.clippingPct,
+          speechRms: quality.speechRms,
+          noiseRms: quality.noiseRms,
+          verdict: quality.verdict,
+          rawWavBase64: encodeWavBase64(raw16k, 16000),
+          cleanedWavBase64: encodeWavBase64(cleanedSamples, 16000),
+          wavSampleRate: 16000,
+        },
+      };
+      setHasExport(true);
+      setExportMsg('');
       setTimeout(() => {
         saveAttempt(word.text, word.focus, scored.overall, scored.heard, JSON.stringify(scored.units));
       }, 300);
     } catch (e) {
       try { stream.stop(); } catch { /* ignore */ }
       const detail = e instanceof Error ? e.message : String(e);
+      if (captured) {
+        lastReport.current = {
+          format: 'english-tutor-analysis',
+          formatVersion: 1,
+          exportedAt: new Date().toISOString(),
+          appVersion: appVersion(),
+          word: word.text,
+          focus: word.focus,
+          ipaUnits: word.units,
+          overallGrade: null,
+          heard: null,
+          units: [],
+          error: detail,
+          audio: {
+            captureSampleRate: captured.sampleRate,
+            captureSeconds: captured.seconds,
+            capturePeak: captured.peak,
+            encoding: captured.encoding,
+            buffers: bufferCount.current,
+            bufferBytes: bufferBytes.current,
+            segments: null,
+            chosenSeconds: null,
+            chosenStartSeconds: null,
+            expectedSeconds: null,
+            candidateSeconds: null,
+            snrDb: null,
+            qualityPeak: null,
+            clippingPct: null,
+            speechRms: null,
+            noiseRms: null,
+            verdict: null,
+            rawWavBase64: encodeWavBase64(
+              resampleTo16k(captured.samples, captured.sampleRate),
+              16000,
+            ),
+            cleanedWavBase64: null,
+            wavSampleRate: 16000,
+          },
+        };
+        setHasExport(true);
+      }
       // Quality verdicts are tutor speech, shown as-is; other errors keep detail.
       setError(
         /^(I could barely|That was too loud|The room is)/.test(detail)
@@ -170,6 +270,9 @@ export default function SoundsScreen() {
   const startRecording = useCallback(async () => {
     setError('');
     setResult(null);
+    setHasExport(false);
+    setExportMsg('');
+    lastReport.current = null;
     const perm = await requestRecordingPermissionsAsync();
     if (!perm.granted) {
       setError('I need the microphone to hear you.');
@@ -219,6 +322,9 @@ export default function SoundsScreen() {
     setResult(null);
     setError('');
     setListenMsg('');
+    setHasExport(false);
+    setExportMsg('');
+    lastReport.current = null;
   }, []);
 
   const listen = useCallback(
@@ -233,6 +339,19 @@ export default function SoundsScreen() {
     },
     [word],
   );
+
+  const exportAnalysis = useCallback(async () => {
+    if (!lastReport.current) return;
+    setExportMsg('Preparing file…');
+    try {
+      const uri = await shareAnalysis(lastReport.current);
+      setExportMsg(`Saved: ${uri.split('/').pop()}`);
+    } catch (e) {
+      setExportMsg(
+        `Export failed: ${e instanceof Error ? e.message : String(e)}`,
+      );
+    }
+  }, []);
 
   // Grade rendered successfully: clear the crash marker.
   useEffect(() => {
@@ -406,6 +525,16 @@ export default function SoundsScreen() {
           <Pressable style={styles.primary} onPress={nextWord}>
             <Text style={styles.primaryText}>Next word</Text>
           </Pressable>
+          {hasExport && (
+            <Pressable
+              style={styles.exportBtn}
+              disabled={phase === 'scoring'}
+              onPress={() => void exportAnalysis()}
+            >
+              <Text style={styles.exportText}>📤 Send analysis</Text>
+            </Pressable>
+          )}
+          {!!exportMsg && <Text style={[styles.small, styles.center]}>{exportMsg}</Text>}
           <Pressable
             style={styles.secondary}
             disabled={phase === 'scoring'}
@@ -454,6 +583,11 @@ const styles = StyleSheet.create({
     alignItems: 'center', marginTop: 10,
   },
   primaryText: { color: '#04111d', fontSize: 17, fontWeight: '900' },
+  exportBtn: {
+    borderRadius: 16, paddingVertical: 14, alignItems: 'center', marginTop: 10,
+    borderWidth: 1, borderColor: '#ffd166', backgroundColor: '#2a2110',
+  },
+  exportText: { color: '#ffd166', fontSize: 16, fontWeight: '800' },
   secondary: {
     borderRadius: 16, paddingVertical: 12, alignItems: 'center', marginTop: 10,
     borderWidth: 1, borderColor: '#2a4a6b',
