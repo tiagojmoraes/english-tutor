@@ -142,25 +142,88 @@ export function scoreWord(
       spans.set(ui, arr);
     }
   }
-  const peakIn = (unit: string, lo: number, hi: number) => {
+  // Distance penalty (nats/frame) for peaks found outside the aligned
+  // span +-2: the widened window must rescue a real onset peak sitting
+  // in the blank gap without letting a wrong word harvest strong peaks
+  // from anywhere in the segment. 0.1 validated off-device on Tiago's
+  // easy/music/ship exports (first unit 33->66, 3->41, 21->24;
+  // wrong-word controls stayed below the correct word).
+  const DIST_PENALTY = 0.1;
+  const peakIn = (unit: string, lo: number, hi: number, spanMinF: number, spanMaxF: number) => {
     const ids = unitTokens(unit);
     let sum = 0;
+    let peakFrame = lo;
     for (const id of ids) {
       let best = -Infinity;
-      for (let t = lo; t < hi; t++) best = Math.max(best, logProbs[t * vocabSize + id]);
+      let bestFrame = lo;
+      for (let t = lo; t < hi; t++) {
+        const dist = Math.max(0, spanMinF - 2 - t, t - (spanMaxF + 2));
+        const val = logProbs[t * vocabSize + id] - DIST_PENALTY * dist;
+        if (val > best) {
+          best = val;
+          bestFrame = t;
+        }
+      }
       sum += best;
+      peakFrame = Math.min(peakFrame === lo ? bestFrame : peakFrame, bestFrame);
     }
-    return sum / ids.length;
+    return { gop: sum / ids.length, peakFrame };
   };
+  // Peak-search window per unit. The aligned span alone is too narrow
+  // at the edges: the segment carries pre-roll/context frames, CTC
+  // assigns the first token to those opening frames (easy: initial i
+  // span 0-20 ms, scored 33 while the real vowel sat in the blank gap
+  // before z; music m=0, ship ʃ lost — same pattern). Blank frames
+  // between two tokens belong to either neighbor, so each unit may
+  // search its half of the adjacent blank gaps; the first unit may
+  // search from frame 0 up to the next unit's span (leading context
+  // is blank-allowed, no penalty), the last up to the segment end.
+  const spanMin = word.units.map((_, ui) => {
+    const ts = spans.get(ui);
+    return ts?.length ? Math.min(...ts) : null;
+  });
+  const spanMax = word.units.map((_, ui) => {
+    const ts = spans.get(ui);
+    return ts?.length ? Math.max(...ts) : null;
+  });
   const unitScores: UnitScore[] = word.units.map((unit, ui) => {
     const ts = spans.get(ui);
     if (!ts?.length)
       return { unit, score: gradeFromGop(-12), color: 'work' as const, gop: -12, startMs: null, endMs: null };
-    const lo = Math.max(0, Math.min(...ts) - 2);
-    const hi = Math.min(frames, Math.max(...ts) + 3);
-    let gop = peakIn(unit, lo, hi);
+    const min = spanMin[ui]!;
+    const max = spanMax[ui]!;
+    // Boundaries at the nearest *separated* neighbor span. When the
+    // word starts late in the segment, CTC parks several initial
+    // tokens in the first frames (music: m/j/u at 0/10/20 ms, z at
+    // 260 ms) — a window bounded by the immediate neighbor would be
+    // 1 frame wide and the real peaks, sitting in the blank gap,
+    // stay invisible. Search up to the first later span that is
+    // really separated (>5 frames past this span), and from the
+    // last earlier separated span.
+    let lo = 0;
+    for (let j = ui - 1; j >= 0; j--) {
+      if (spanMax[j] != null && spanMax[j]! < min - 5) {
+        lo = Math.floor((spanMax[j]! + min) / 2);
+        break;
+      }
+    }
+    let hi = frames;
+    for (let j = ui + 1; j < word.units.length; j++) {
+      if (spanMin[j] != null && spanMin[j]! > max + 5) {
+        hi = Math.ceil((max + spanMin[j]!) / 2) + 1;
+        break;
+      }
+    }
+    if (ui > 0 && lo === 0) lo = Math.max(0, min - 2);
+    lo = Math.min(lo, min);
+    hi = Math.max(hi, max + 1);
+    let { gop, peakFrame } = peakIn(unit, lo, Math.max(hi, lo + 1), min, max);
     for (const variant of VARIANTS[unit] ?? []) {
-      gop = Math.max(gop, peakIn(variant, lo, hi) - 1.0);
+      const v = peakIn(variant, lo, Math.max(hi, lo + 1), min, max);
+      if (v.gop - 1.0 > gop) {
+        gop = v.gop - 1.0;
+        peakFrame = v.peakFrame;
+      }
     }
     const score = gradeFromGop(gop);
     const color = score >= 0.65 ? 'good' : score >= 0.35 ? 'mid' : 'work';
@@ -169,8 +232,10 @@ export function scoreWord(
       score,
       color,
       gop,
-      startMs: Math.min(...ts) * 10,
-      endMs: (Math.max(...ts) + 1) * 10,
+      // Real onset: where the unit's peak actually sits, not where
+      // the alignment parked it in the context frames.
+      startMs: peakFrame * 10,
+      endMs: (Math.max(max, peakFrame) + 1) * 10,
     };
   });
   // Overall: mean with the weakest unit at half weight — one hard sound
