@@ -126,6 +126,20 @@ export type ScoreResult = {
     targetTokens: number;
     heardTokens: number;
     minUnitScore: number;
+    // Gate v3 (2026-12-27): Tiago said "shit" for sheep and graded
+    // 70 identity 0.70 — a minimal pair slipped through because no
+    // feature asked whether a NEIGHBOR word (ʃɪt) explains the audio
+    // better than the target (ʃip). deltaNeighborPerToken is target
+    // vs best generated minimal-pair neighbor (1-2 confusable
+    // substitutions, final consonant included); negative means the
+    // neighbor fits the lock better than the key presented.
+    deltaNeighborPerToken: number;
+    bestNeighbor: string; // neighbor IPA units, space-joined
+    weightedHeardDistance: number; // confusability-weighted edit dist
+    finalAlt: number; // substitution evidence of the final unit
+    deltaFinalNeighbor: number; // target vs best final-only swap (nats)
+    bestFinalNeighbor: string;
+    minimalPairSuspect: number; // 0/1 for export // high grade, far decode, neighbor ties
   };
 };
 
@@ -559,6 +573,108 @@ export function scoreWord(
         );
     return d[a.length][b.length];
   };
+  // Minimal-pair neighbors: substitute 1 (and, for short words, 2)
+  // units with confusable sounds — the words a learner actually
+  // swaps in (sheep->shit/ship, sit->seat, think->sink...). Accepted
+  // variants are excluded: a native-like realization is not another
+  // word. Final-consonant neighbors are always included, since a
+  // final p/t/k swap is exactly how a wrong word wears the target's
+  // clothes (shit for sheep).
+  const CONFUSABLE: Record<string, string[]> = {
+    p: ['t', 'k', 'b'], t: ['p', 'k', 'd'], k: ['t', 'p', 'ɡ'],
+    b: ['p', 'd'], d: ['t', 'b'], 'ɡ': ['k', 'd'],
+    'ʃ': ['s', 'tʃ'], s: ['ʃ', 'z'], z: ['s'], 'θ': ['t', 's', 'f'],
+    'ð': ['d', 'z'], f: ['v', 'θ'], v: ['f', 'b'], 'ʒ': ['dʒ', 'z'], h: [],
+    'tʃ': ['ʃ', 'dʒ'], 'dʒ': ['tʃ', 'ʒ'],
+    m: ['n'], n: ['m', 'ŋ'], 'ŋ': ['n'],
+    i: ['ɪ', 'e'], 'ɪ': ['i', 'ɛ'], 'ɛ': ['æ', 'ɪ'], 'æ': ['ɛ', 'a'],
+    'ʌ': ['a', 'ə'], 'ə': ['ʌ', 'a'], 'ɑ': ['ɔ', 'a'], 'ɔ': ['ɑ', 'o'],
+    'ʊ': ['u', 'o'], u: ['ʊ'], 'aɪ': ['a'], 'aʊ': ['a'], 'eɪ': ['e'],
+    'oʊ': ['o'], 'ɚ': ['ə'], 'ɝ': ['ə'],
+    w: ['v'], 'ɹ': ['w', 'l'], l: ['ɹ'], j: [],
+  };
+  let bestNeighborLogP = -Infinity;
+  let bestNeighbor = '';
+  let bestFinalNeighborLogP = -Infinity;
+  let bestFinalNeighbor = '';
+  {
+    const subs: { ui: number; alt: string }[] = [];
+    // Ceiling units (ʃ/θ/ð/ʒ/tʃ/dʒ/æ/ɝ) are excluded as swap
+    // sources: the motor hears s for a correct ʃ onset (best
+    // neighbor of both sheep-correct and shit was "s i b"), so
+    // those swaps measure motor ceiling, not word identity.
+    const CEILING_SWAP = new Set(['ʃ', 'θ', 'ð', 'ʒ', 'tʃ', 'dʒ', 'æ', 'ɝ']);
+    word.units.forEach((unit, ui) => {
+      if (CEILING_SWAP.has(unit)) return;
+      for (const alt of CONFUSABLE[unit] ?? []) {
+        if ((VARIANTS[unit] ?? []).includes(alt)) continue;
+        subs.push({ ui, alt });
+      }
+    });
+    const neighborSeq = (changes: { ui: number; alt: string }[]) => {
+      const units = [...word.units];
+      changes.forEach((c) => (units[c.ui] = c.alt));
+      return { units, tokens: units.flatMap((u) => unitTokens(u)) };
+    };
+    const consider = (changes: { ui: number; alt: string }[]) => {
+      const { units, tokens: seq } = neighborSeq(changes);
+      const v = ctcForward(seq, logProbs, frames, vocabSize);
+      if (v > bestNeighborLogP) {
+        bestNeighborLogP = v;
+        bestNeighbor = units.join(' ');
+      }
+    };
+    subs.forEach((s) => consider([s]));
+    // Final-only neighbor tracked separately: p->t at the end is
+    // the minimal-pair swap that matters most (sheep/shit).
+    subs
+      .filter((s) => s.ui === word.units.length - 1)
+      .forEach((s) => {
+        const { units, tokens: seq } = neighborSeq([s]);
+        const v = ctcForward(seq, logProbs, frames, vocabSize);
+        if (v > bestFinalNeighborLogP) {
+          bestFinalNeighborLogP = v;
+          bestFinalNeighbor = units.join(' ');
+        }
+      });
+    // Two swaps for short words: shit differs from sheep in vowel
+    // AND final consonant; single-swap neighbors (ship, ʃit) each
+    // capture only half the evidence.
+    if (word.units.length <= 4) {
+      for (let i = 0; i < subs.length; i++)
+        for (let j = i + 1; j < subs.length; j++)
+          if (subs[i].ui !== subs[j].ui) consider([subs[i], subs[j]]);
+    }
+  }
+  // Confusability-weighted edit distance, greedy decode vs target:
+  // swapping within a sound class costs less than crossing classes,
+  // and a final-token mismatch costs double — the end of the word
+  // is where minimal pairs part ways.
+  const tokenClass = (id: number): string => {
+    const ch = VOCAB[id] ?? '';
+    if ('iɪeɛæaɑɔoʊuʌəɚɝ'.includes(ch)) return 'vowel';
+    if ('ptkbdɡg'.includes(ch)) return 'stop';
+    if ('fvθðszʃʒh'.includes(ch)) return 'fricative';
+    if ('mnŋ'.includes(ch)) return 'nasal';
+    return 'approx';
+  };
+  const weightedLev = (a: number[], b: number[]): number => {
+    const d: number[][] = Array.from({ length: a.length + 1 }, (_, i) => [
+      i,
+      ...Array(b.length).fill(0),
+    ]);
+    for (let j = 0; j <= b.length; j++) d[0][j] = j;
+    for (let i = 1; i <= a.length; i++)
+      for (let j = 1; j <= b.length; j++) {
+        const subCost =
+          a[i - 1] === b[j - 1]
+            ? 0
+            : (tokenClass(a[i - 1]) === tokenClass(b[j - 1]) ? 0.5 : 1) *
+              (i === a.length ? 2 : 1);
+        d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + subCost);
+      }
+    return d[a.length][b.length];
+  };
   const mean = (xs: number[]) => xs.reduce((a, x) => a + x, 0) / Math.max(xs.length, 1);
   const CEILING_UNITS = new Set(['tʃ', 'dʒ', 'æ', 'ɝ', 'ʃ', 'θ', 'ð', 'ʒ']);
   const identityFeatures = {
@@ -574,7 +690,38 @@ export function scoreWord(
     targetTokens: tokens.length,
     heardTokens: heardTokens.length,
     minUnitScore: Math.min(...unitScores.map((u) => u.score)),
+    deltaNeighborPerToken:
+      bestNeighborLogP === -Infinity
+        ? 0
+        : (logPCorrect - bestNeighborLogP) / Math.max(tokens.length, 1),
+    bestNeighbor,
+    weightedHeardDistance:
+      weightedLev(tokens, heardTokens) / Math.max(tokens.length, heardTokens.length, 1),
+    finalAlt: unitScores[unitScores.length - 1]?.evidenceAlt ?? 0,
+    deltaFinalNeighbor:
+      bestFinalNeighborLogP === -Infinity ? 0 : logPCorrect - bestFinalNeighborLogP,
+    bestFinalNeighbor,
+    minimalPairSuspect: 0,
   };
+  // Minimal-pair suspicion (gate v3): a HIGH phoneme grade harvested
+  // while the free decode is far from the target (confusability-
+  // weighted, final mismatch double) AND a generated minimal-pair
+  // neighbor explains the audio nearly as well as the target
+  // (deltaNeighbor >= -0.35/token) means identity is not proven —
+  // the key resembles the lock but may be the neighbor's key
+  // (shit for sheep: raw 70, wDist 1.13, neighbor ʃib -0.31).
+  // Bench 2026-12-27: fires on shit/sheep + 1 wrong control, on
+  // zero correct corpus/native words. Cap 35, verdict borderline.
+  // Honest ceiling: ZIPA posteriors alone rank shit CLOSER to sheep
+  // than Tiago's correct sheep (neighbor -0.31 vs -0.44); this rule
+  // is suspicion, not proof of the neighbor word.
+  identityFeatures.minimalPairSuspect =
+    overallRaw >= 0.68 &&
+    identityFeatures.weightedHeardDistance >= 1.05 &&
+    identityFeatures.deltaNeighborPerToken >= -0.35 &&
+    bestNeighbor !== ''
+      ? 1
+      : 0;
   const ceilingFrac =
     word.units.filter((u) => CEILING_UNITS.has(u)).length / word.units.length;
   const framesPerToken = frames / Math.max(tokens.length, 1);
@@ -599,15 +746,17 @@ export function scoreWord(
       identityFeatures.heardDistance >= 0.8 &&
       identity < 0.8)
       ? 'wrong'
-      : identity < 0.28
+      : identity < 0.28 || identityFeatures.minimalPairSuspect === 1
         ? 'borderline'
         : 'ok';
   const overall =
     identityVerdict === 'wrong'
       ? Math.min(overallRaw, 0.25)
-      : identityVerdict === 'borderline'
-        ? Math.min(overallRaw, 0.45)
-        : overallRaw;
+      : identityFeatures.minimalPairSuspect === 1
+        ? Math.min(overallRaw, 0.35)
+        : identityVerdict === 'borderline'
+          ? Math.min(overallRaw, 0.45)
+          : overallRaw;
   return {
     units: unitScores,
     heard,
