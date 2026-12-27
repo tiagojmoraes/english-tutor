@@ -74,7 +74,11 @@ export type AnalysisReport = {
   word: string;
   focus: string;
   ipaUnits: string[];
-  overallGrade: number | null; // 0..100
+  overallGrade: number | null; // 0..100, after identity gate cap
+  overallRawGrade?: number | null; // phoneme grade before identity gate
+  identity?: number | null; // word-identity gate 0..1
+  identityVerdict?: string | null; // ok | borderline | wrong
+  identityFeatures?: Record<string, number | string> | null;
   heard: string | null;
   units: {
     unit: string;

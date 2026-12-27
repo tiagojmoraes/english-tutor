@@ -173,11 +173,14 @@ export async function recognize(
   let chosenIdx = 0;
   let best = await runCandidate(candidates[0]);
   if (word && candidates.length > 1) {
-    let bestScore = scoreWord(word, best.logProbs, best.frames, best.vocabSize).overall;
+    // Select by RAW phoneme grade: identity gate caps overall, and
+    // selecting by capped grade lets a wrong word evade the gate by
+    // finding a slice that passes identity. Gate judges the winner.
+    let bestScore = scoreWord(word, best.logProbs, best.frames, best.vocabSize).overallRaw;
     for (let i = 1; i < candidates.length; i++) {
       try {
         const alt = await runCandidate(candidates[i]);
-        const altScore = scoreWord(word, alt.logProbs, alt.frames, alt.vocabSize).overall;
+        const altScore = scoreWord(word, alt.logProbs, alt.frames, alt.vocabSize).overallRaw;
         // Small prior for heuristic rank: only switch on a clear win.
         if (altScore > bestScore + 0.03) {
           best = alt;

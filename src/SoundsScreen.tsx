@@ -186,6 +186,10 @@ export default function SoundsScreen() {
         focus: word.focus,
         ipaUnits: word.units,
         overallGrade: Math.round(scored.overall * 100),
+        overallRawGrade: Math.round(scored.overallRaw * 100),
+        identity: scored.identity,
+        identityVerdict: scored.identityVerdict,
+        identityFeatures: scored.identityFeatures,
         heard: scored.heard,
         units: scored.units.map((u) => ({
           unit: u.unit,
@@ -593,9 +597,13 @@ export default function SoundsScreen() {
                 })}
               </View>
               <Text style={[styles.body, styles.center]}>
-                {weakest.color === 'good'
-                  ? 'That sounded clear. Beautiful.'
-                  : `I understood you.\nLet's work on this sound: ${weakest.unit}`}
+                {result.identityVerdict === 'wrong'
+                  ? "That wasn't the word — listen and try again."
+                  : result.identityVerdict === 'borderline'
+                    ? "I'm not sure that was the word. Listen and try again."
+                    : weakest.color === 'good'
+                      ? 'That sounded clear. Beautiful.'
+                      : `I understood you.\nLet's work on this sound: ${weakest.unit}`}
               </Text>
             </>
           )}

@@ -15,7 +15,7 @@
 //     the first real sound.
 // Model output frames are 20 ms (Zipformer subsampling 2 over 10 ms
 // fbank shift) — rhythm durations use FRAME_MS, not 10.
-import { VOCAB, Word, unitTokens } from './words';
+import { VOCAB, WORDS, Word, unitTokens } from './words';
 
 // Accepted native/learner variants per unit (partial credit, -1 nat).
 const VARIANTS: Record<string, string[]> = {
@@ -101,11 +101,28 @@ export type UnitScore = {
   evidenceAlt: number; // logP(correct) - logP(best other sound here)
   center: number; // calibration center used for this unit
 };
+export type IdentityVerdict = 'ok' | 'borderline' | 'wrong';
 export type ScoreResult = {
   units: UnitScore[];
   heard: string;
-  overall: number;
+  overall: number; // after identity gate cap
+  overallRaw: number; // phoneme grade before identity gate
   logPPerFrame: number; // sequence evidence, debug/calibration
+  // Word-identity gate (2026-12-27): Tiago said "texugo" for target
+  // together and got 50 — phoneme harvesting graded a different word.
+  // Identity is a logistic over sequence evidence (see scoreWord);
+  // 'wrong' caps overall at 25, 'borderline' at 45. Bars stay shown.
+  identity: number; // 0..1, calibrated on corpus20 + native controls
+  identityVerdict: IdentityVerdict;
+  identityFeatures: {
+    logPPerFrame: number;
+    deltaAltPerFrame: number; // target vs best other common word
+    bestAltWord: string;
+    deltaHeardPerToken: number; // target vs free greedy decode
+    heardDistance: number; // normalized token edit distance
+    meanAlt: number;
+    meanGop: number;
+  };
 };
 
 export function greedyDecode(logProbs: Float32Array, frames: number, vocabSize: number): string {
@@ -465,13 +482,118 @@ export function scoreWord(
     });
     weights[weakest] = 0.5;
   }
-  const overall =
+  const overallRaw =
     unitScores.reduce((a, u, i) => a + u.score * weights[i], 0) /
     weights.reduce((a, w) => a + w, 0);
+
+  // ---- Word-identity gate -------------------------------------------
+  // Semantic identity before phoneme credit: is this audio the target
+  // word at all? Features (all sequence-level, alignment-free):
+  //  logPPerFrame     CTC forward of target, per frame
+  //  deltaAltPerFrame target vs best OTHER common word (WORDS bank)
+  //  deltaHeardPerToken target vs free greedy decode sequence
+  //  heardDistance    token edit distance, greedy decode vs target
+  //  meanAlt/meanGop  per-unit substitution evidence / peak GOP
+  // Calibrated 2026-12-27 on corpus20 (Tiago correct, mean identity
+  // 0.62) + native US correct (0.72) vs wrong-target controls
+  // (Tiago 0.35, native 0.29). Separation is modest because hard
+  // correct words (church/cat/ship — motor ceiling) live near wrong
+  // controls; ceiling-unit fraction earns allowance so the gate does
+  // not re-punish known motor ceilings. Caps: wrong <=25,
+  // borderline <=45. Extra texugo rule: a long mismatch already
+  // grades <=55 raw with identity <0.5 — that is another word, cap
+  // 25 (no correct corpus word graded under 62 raw).
+  const heard = greedyDecode(logProbs, frames, vocabSize);
+  const heardTokens: number[] = [];
+  {
+    let prev = -1;
+    for (let t = 0; t < frames; t++) {
+      let best = 0;
+      let bestVal = -Infinity;
+      for (let v = 0; v < vocabSize; v++) {
+        const val = logProbs[t * vocabSize + v];
+        if (val > bestVal) {
+          bestVal = val;
+          best = v;
+        }
+      }
+      if (best !== prev && best !== 0 && best !== SPACE_ID) heardTokens.push(best);
+      prev = best;
+    }
+  }
+  const logPHeard = heardTokens.length
+    ? ctcForward(heardTokens, logProbs, frames, vocabSize)
+    : logPCorrect;
+  let bestAltPerFrame = -Infinity;
+  let bestAltWord = '';
+  for (const alt of WORDS) {
+    if (alt.text === word.text) continue;
+    const altTokens = alt.units.flatMap((u) => unitTokens(u));
+    const v = ctcForward(altTokens, logProbs, frames, vocabSize) / frames;
+    if (v > bestAltPerFrame) {
+      bestAltPerFrame = v;
+      bestAltWord = alt.text;
+    }
+  }
+  const lev = (a: number[], b: number[]): number => {
+    const d: number[][] = Array.from({ length: a.length + 1 }, (_, i) => [
+      i,
+      ...Array(b.length).fill(0),
+    ]);
+    for (let j = 0; j <= b.length; j++) d[0][j] = j;
+    for (let i = 1; i <= a.length; i++)
+      for (let j = 1; j <= b.length; j++)
+        d[i][j] = Math.min(
+          d[i - 1][j] + 1,
+          d[i][j - 1] + 1,
+          d[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1),
+        );
+    return d[a.length][b.length];
+  };
+  const mean = (xs: number[]) => xs.reduce((a, x) => a + x, 0) / Math.max(xs.length, 1);
+  const CEILING_UNITS = new Set(['tʃ', 'dʒ', 'æ', 'ɝ', 'ʃ', 'θ', 'ð', 'ʒ']);
+  const identityFeatures = {
+    logPPerFrame: logPCorrect / frames,
+    deltaAltPerFrame: logPCorrect / frames - bestAltPerFrame,
+    bestAltWord,
+    deltaHeardPerToken: (logPCorrect - logPHeard) / Math.max(tokens.length, 1),
+    heardDistance:
+      lev(tokens, heardTokens) / Math.max(tokens.length, heardTokens.length, 1),
+    meanAlt: mean(unitScores.map((u) => u.evidenceAlt)),
+    meanGop: mean(unitScores.map((u) => u.gop)),
+  };
+  const ceilingFrac =
+    word.units.filter((u) => CEILING_UNITS.has(u)).length / word.units.length;
+  const z =
+    1.1 * (identityFeatures.logPPerFrame + 1.35) +
+    1.8 * (identityFeatures.deltaAltPerFrame + 0.08) +
+    0.35 * (identityFeatures.meanAlt + 2.2) -
+    1.6 * (identityFeatures.heardDistance - 0.85) +
+    0.5 * (identityFeatures.meanGop + 2.85) +
+    1.2 * ceilingFrac +
+    0.35 * (identityFeatures.deltaHeardPerToken + 2.2) +
+    0.5;
+  const identity = 1 / (1 + Math.exp(-z));
+  const identityVerdict: IdentityVerdict =
+    identity < 0.15 || (overallRaw <= 0.55 && identity < 0.5)
+      ? 'wrong'
+      : identity < 0.28
+        ? 'borderline'
+        : 'ok';
+  const overall =
+    identityVerdict === 'wrong'
+      ? Math.min(overallRaw, 0.25)
+      : identityVerdict === 'borderline'
+        ? Math.min(overallRaw, 0.45)
+        : overallRaw;
   return {
     units: unitScores,
-    heard: greedyDecode(logProbs, frames, vocabSize),
+    heard,
     overall,
+    overallRaw,
     logPPerFrame: logPCorrect / Math.max(frames, 1),
+    identity,
+    identityVerdict,
+    identityFeatures,
   };
 }
