@@ -270,3 +270,82 @@ export function spectralDistance(
   if (!mine.frames) return null;
   return dtwDistance(mine, ref);
 }
+
+// Acoustic identity evidence beyond the posterior (gate v6,
+// 2026-12-27): Tiago said "Cheetos" for sheep and passed 69 —
+// ZIPA posteriors rank it like his correct sheep, but the SOUND
+// differs in ways a waveform shows plainly: Cheetos ends in a
+// strong fricative tail (/s/, zero-crossing rate 0.71, tail RMS
+// 0.77 of whole) while sheep ends in a quiet stop (/p/, ZCR
+// 0.08, RMS 0.05), and it carries extra energy nuclei after the
+// main peak (second syllable). Same-language neighbors part ways
+// in manner and syllable count; measure both, generically.
+export type AcousticEvidence = {
+  tailZcr: number; // zero-crossing rate, last 150 ms of segment
+  tailRmsRel: number; // tail RMS / whole-segment RMS
+  nuclei: number; // energy peaks >25% of max, >=120 ms apart
+  extraNuclei: number; // strong peaks after main peak, deep valley
+};
+
+export function acousticEvidence(samples16k: Float32Array): AcousticEvidence {
+  const x = samples16k;
+  if (x.length < 1600) return { tailZcr: 0, tailRmsRel: 0, nuclei: 0, extraNuclei: 0 };
+  const segStats = (a: number, b: number) => {
+    let e = 0;
+    let z = 0;
+    for (let i = a; i < b; i++) {
+      e += x[i] * x[i];
+      if (i > a && (x[i] >= 0) !== (x[i - 1] >= 0)) z++;
+    }
+    return { rms: Math.sqrt(e / Math.max(b - a, 1)), zcr: z / Math.max(b - a, 1) };
+  };
+  const whole = segStats(0, x.length);
+  const tail = segStats(Math.max(0, x.length - 2400), x.length);
+  // Energy envelope nuclei: 10 ms hop RMS, 50 ms smoothing.
+  const hop = 160;
+  const win = 400;
+  const env: number[] = [];
+  for (let i = 0; i + win < x.length; i += hop) {
+    let s = 0;
+    for (let j = 0; j < win; j++) s += x[i + j] * x[i + j];
+    env.push(Math.sqrt(s / win));
+  }
+  const sm = env.map((_, i) => {
+    let s = 0;
+    let c = 0;
+    for (let k = -2; k <= 2; k++) {
+      const j = i + k;
+      if (j >= 0 && j < env.length) {
+        s += env[j];
+        c++;
+      }
+    }
+    return s / c;
+  });
+  const max = Math.max(...sm, 1e-9);
+  const peaks: number[] = [];
+  for (let i = 1; i < sm.length - 1; i++) {
+    if (sm[i] >= sm[i - 1] && sm[i] >= sm[i + 1] && sm[i] > 0.25 * max) {
+      if (peaks.length && i - peaks[peaks.length - 1] < 12) {
+        if (sm[i] > sm[peaks[peaks.length - 1]]) peaks[peaks.length - 1] = i;
+      } else peaks.push(i);
+    }
+  }
+  const mainIdx = peaks.reduce(
+    (best, p, i) => (sm[p] > sm[peaks[best]] ? i : best),
+    0,
+  );
+  let extraNuclei = 0;
+  for (let k = mainIdx + 1; k < peaks.length; k++) {
+    let valley = Infinity;
+    for (let i = peaks[k - 1]; i <= peaks[k]; i++) valley = Math.min(valley, sm[i]);
+    if (sm[peaks[k]] >= 0.4 * max && valley <= 0.5 * Math.min(sm[peaks[k - 1]], sm[peaks[k]]))
+      extraNuclei++;
+  }
+  return {
+    tailZcr: tail.zcr,
+    tailRmsRel: whole.rms > 0 ? tail.rms / whole.rms : 0,
+    nuclei: peaks.length,
+    extraNuclei,
+  };
+}

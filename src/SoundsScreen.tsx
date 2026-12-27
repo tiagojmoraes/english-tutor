@@ -5,6 +5,7 @@ import { PROOF_WORDS, WORDS, Word, dictionarySize, randomDictionaryWord } from '
 import { downloadModel, modelReady, recognize, testEngine } from './model';
 import { clearStep, markStep, readLastStep } from './diag';
 import { ScoreResult, scoreWord } from './score';
+import { acousticEvidence } from './spectral';
 import { ThreeAnalyses, analysisLines, buildAnalyses } from './analyses';
 import { saveAttempt } from './db';
 import { CapturedAudio, readCapturedWav, recordingUri } from './audioCapture';
@@ -209,7 +210,10 @@ export default function SoundsScreen() {
       setStepText('Scoring sounds…');
       // Identity first, phonemes second (Tiago): scoreWord decides
       // the whole-word verdict before any phoneme grade is valid.
-      const scored = scoreWord(word, logProbs, frames, vocabSize, spectralDistance);
+      const scored = scoreWord(
+        word, logProbs, frames, vocabSize, spectralDistance,
+        acousticEvidence(cleanedSamples),
+      );
       if (!scored.units.length) throw new Error('No sounds scored');
       await markStep('Showing grade…');
       setStepText('Showing grade…');

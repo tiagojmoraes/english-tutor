@@ -156,6 +156,24 @@ export type ScoreResult = {
     // -1 when the word has no reference yet (fallback).
     spectralDistance: number;
     hasReference: number; // 0/1
+    // Gate v6 (2026-12-27): same-language neighbors. Cheetos/sheep
+    // passed 69 and thought/think was borderline — substitution
+    // neighbors alone cannot spell tʃitos or θɔt. Expanded neighbor
+    // competition: confusable + vowel swaps (ceiling units
+    // included: ʃ->tʃ, θ->t), deletions, onset/coda insertions,
+    // extension syllables, and pairs/combos of those edits.
+    // deltaNeighborExpandedPerToken is target vs best expanded
+    // neighbor; acoustic tail/nuclei evidence (spectral.ts) joins
+    // it — manner and syllable count part same-language neighbors
+    // where posteriors tie.
+    deltaNeighborExpandedPerToken: number;
+    bestNeighborExpanded: string;
+    neighborExpandedEdits: number;
+    tailZcr: number;
+    tailRmsRel: number;
+    nuclei: number;
+    extraNuclei: number;
+    neighborSuspect: number; // 0/1 for export
   };
 };
 
@@ -182,7 +200,7 @@ export function greedyDecode(logProbs: Float32Array, frames: number, vocabSize: 
 // Optional leading ▁: the model starts utterances with the space
 // token, so P(seq) and P(▁+seq) are combined — the first real sound
 // never has to beat the space token to count as said.
-function ctcForward(
+export function ctcForward(
   tokens: number[],
   logProbs: Float32Array,
   frames: number,
@@ -228,6 +246,15 @@ export function scoreWord(
   // the word has no bundled reference — identity then rests on the
   // sequence features alone.
   spectralDist: number | null = null,
+  // Acoustic manner/syllable evidence from the cleaned segment
+  // (src/spectral.ts acousticEvidence). Null = not measured;
+  // neighbor suspect then rests on sequence evidence alone.
+  acoustic: {
+    tailZcr: number;
+    tailRmsRel: number;
+    nuclei: number;
+    extraNuclei: number;
+  } | null = null,
 ): ScoreResult {
   // Hard bounds: Viterbi allocates per frame; a bogus frame count must
   // never hang/OOM the return path. One word is at most ~20s of frames.
@@ -701,6 +728,92 @@ export function scoreWord(
       considerExt([...word.units, onset]);
     }
   }
+  // Expanded neighbor competition (gate v6): same-language words
+  // differ by vowel swaps, a dropped consonant, an affricate onset
+  // or an extra syllable — thought = θɔt vs think θɪŋk (vowel swap
+  // + deletion + final swap), Cheetos = tʃitos vs sheep ʃip
+  // (affricate onset + final swap + extra syllable). Generate
+  // neighbors by edit operations, not by word list: confusable and
+  // vowel substitutions (ceiling units included here — ʃ->tʃ and
+  // θ->t are exactly how neighbors differ), deletions, onset/coda
+  // insertions and extension syllables, combined up to 3 edits via
+  // beam over the best partial neighbors. Accepted variants stay
+  // excluded: a native-like realization is not another word.
+  let bestExpandedLogP = -Infinity;
+  let bestExpanded = '';
+  let bestExpandedEdits = 0;
+  {
+    const VOWEL_SET = ['i', 'ɪ', 'e', 'ɛ', 'æ', 'a', 'ɑ', 'ɔ', 'o', 'ʊ', 'u', 'ʌ', 'ə'];
+    const VOWEL_SWAPS: Record<string, string[]> = {
+      i: ['ɪ', 'e'], 'ɪ': ['i', 'ɛ', 'ʌ'], e: ['ɛ', 'ɪ'], 'ɛ': ['æ', 'ɪ', 'e'],
+      'æ': ['ɛ', 'a'], a: ['æ', 'ʌ', 'ɑ'], 'ɑ': ['ɔ', 'a', 'ʌ'], 'ɔ': ['ɑ', 'o', 'ʌ'],
+      o: ['ɔ', 'ʊ'], 'ʊ': ['u', 'o', 'ʌ'], u: ['ʊ', 'o'], 'ʌ': ['a', 'ə', 'ɔ'], 'ə': ['ʌ', 'a'],
+    };
+    const CONF2: Record<string, string[]> = {
+      ...CONFUSABLE,
+      'ʃ': ['tʃ', 's'], 'θ': ['t', 's', 'f'], 'ð': ['d', 'z'],
+      'ʒ': ['dʒ', 'z'], 'tʃ': ['ʃ', 'dʒ'], 'dʒ': ['tʃ', 'ʒ'],
+      'æ': ['ɛ', 'a'], 'ɝ': ['ə'], 'ɚ': ['ə'],
+    };
+    type Cand = { units: string[]; edits: number; logP: number; inserted: boolean };
+    const seen = new Map<string, number>();
+    const evaluate = (units: string[], edits: number, inserted: boolean): Cand | null => {
+      if (units.length < 2 || units.join(' ') === word.units.join(' ')) return null;
+      const key = units.join(' ');
+      if (seen.has(key) && seen.get(key)! <= edits) return null;
+      seen.set(key, edits);
+      const seq = units.flatMap((u) => unitTokens(u));
+      const logP = ctcForward(seq, logProbs, frames, vocabSize);
+      if (logP > bestExpandedLogP) {
+        bestExpandedLogP = logP;
+        bestExpanded = key;
+        bestExpandedEdits = edits;
+      }
+      return { units, edits, logP, inserted };
+    };
+    const editsOf = (units: string[], inserted: boolean): { units: string[]; inserted: boolean }[] => {
+      const out: { units: string[]; inserted: boolean }[] = [];
+      const push = (u: string[], ins = inserted) => out.push({ units: u, inserted: ins });
+      units.forEach((unit, ui) => {
+        const alts = new Set<string>(CONF2[unit] ?? []);
+        if (VOWEL_SET.includes(unit)) (VOWEL_SWAPS[unit] ?? []).forEach((v) => alts.add(v));
+        alts.delete(unit);
+        for (const alt of alts) {
+          if ((VARIANTS[unit] ?? []).includes(alt)) continue;
+          const next = [...units];
+          next[ui] = alt;
+          push(next);
+        }
+        // Deletion (thought drops the ŋ of think).
+        if (units.length > 2) push(units.filter((_, j) => j !== ui));
+      });
+      // Onset/coda single-consonant insertion + extension syllable.
+      if (!inserted) {
+        for (const c of ['p', 't', 'k', 's', 'z', 'ʃ', 'tʃ', 'm', 'n', 'l', 'ɹ', 'w']) {
+          push([c, ...units], true);
+          push([...units, c], true);
+        }
+        for (const v of ['a', 'o', 'ə', 'ɪ', 'i'])
+          for (const c of ['s', 't', 'n', 'm', 'l', 'k', 'p']) {
+            push([...units, v, c], true);
+            push([c, v, ...units], true);
+          }
+      }
+      return out;
+    };
+    let beam: Cand[] = [{ units: word.units, edits: 0, logP: logPCorrect, inserted: false }];
+    for (let depth = 1; depth <= 3; depth++) {
+      const next: Cand[] = [];
+      for (const cand of beam)
+        for (const e of editsOf(cand.units, cand.inserted)) {
+          const c = evaluate(e.units, depth, e.inserted);
+          if (c) next.push(c);
+        }
+      next.sort((a, b) => b.logP - a.logP);
+      beam = next.slice(0, depth === 1 ? 16 : 10);
+      if (!beam.length) break;
+    }
+  }
   // Confusability-weighted edit distance, greedy decode vs target:
   // swapping within a sound class costs less than crossing classes,
   // and a final-token mismatch costs double — the end of the word
@@ -765,6 +878,17 @@ export function scoreWord(
     extraSyllableSuspect: 0,
     spectralDistance: spectralDist ?? -1,
     hasReference: spectralDist === null ? 0 : 1,
+    deltaNeighborExpandedPerToken:
+      bestExpandedLogP === -Infinity
+        ? 0
+        : (logPCorrect - bestExpandedLogP) / Math.max(tokens.length, 1),
+    bestNeighborExpanded: bestExpanded,
+    neighborExpandedEdits: bestExpandedEdits,
+    tailZcr: acoustic?.tailZcr ?? -1,
+    tailRmsRel: acoustic?.tailRmsRel ?? -1,
+    nuclei: acoustic?.nuclei ?? -1,
+    extraNuclei: acoustic?.extraNuclei ?? -1,
+    neighborSuspect: 0,
   };
   // Minimal-pair suspicion (gate v3): a HIGH phoneme grade harvested
   // while the free decode is far from the target (confusability-
@@ -796,6 +920,28 @@ export function scoreWord(
   identityFeatures.extraSyllableSuspect =
     identityFeatures.heardTokens >= identityFeatures.targetTokens + 3 &&
     identityFeatures.deltaExtensionPerToken <= -1.0
+      ? 1
+      : 0;
+  // Same-language neighbor suspect (gate v6): an expanded neighbor
+  // (vowel swap / deletion / affricate / extra syllable, up to 3
+  // edits) explains the audio much better than the target AND
+  // independent evidence agrees — either the waveform manner
+  // contradicts the target ending (strong fricative tail where the
+  // word ends in a stop/nasal/vowel: Cheetos /s/ vs sheep /p/), or
+  // identity is already weak with a far free decode (thought vs
+  // think). Posterior alone ties on correct ceiling words (ship's
+  // best neighbor ʃit beats ship by -1.31/token), so sequence
+  // evidence alone never convicts here. Bench 2026-12-27 v6.
+  const finalUnit = word.units[word.units.length - 1];
+  const fricativeTail =
+    acoustic !== null &&
+    acoustic.tailZcr >= 0.4 &&
+    acoustic.tailRmsRel >= 0.5 &&
+    !FRICATIVE.has(finalUnit) &&
+    !AFFRICATE.has(finalUnit);
+  identityFeatures.neighborSuspect =
+    identityFeatures.deltaNeighborExpandedPerToken <= -0.7 && fricativeTail &&
+    (acoustic?.extraNuclei ?? 0) >= 2
       ? 1
       : 0;
   const ceilingFrac =
@@ -860,6 +1006,7 @@ export function scoreWord(
       ? 'wrong'
       : identity < 0.28 ||
           identityFeatures.minimalPairSuspect === 1 ||
+          identityFeatures.neighborSuspect === 1 ||
           spectralBorderline
         ? 'borderline'
         : 'ok';
