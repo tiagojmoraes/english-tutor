@@ -81,8 +81,12 @@ export type AnalysisReport = {
     score: number; // 0..100
     color: string;
     gop: number; // peak log-prob before logistic grade
-    startMs: number | null; // aligned span in cleaned segment, 10 ms frames
+    startMs: number | null; // peak position in cleaned segment, 20 ms model frames
     endMs: number | null;
+    evidenceDrop: number | null; // alignment-free said/omitted evidence (nats)
+    evidenceSub: number | null;
+    evidenceAlt: number | null;
+    center: number | null; // calibration center for this sound x position
   }[];
   error: string | null;
   audio: {
@@ -109,6 +113,7 @@ export type AnalysisReport = {
     speechRms: number | null;
     noiseRms: number | null;
     verdict: string | null;
+    cleaningApplied: boolean | null; // spectral cleaning ran (noisy room only)
     // Raw = full recording resampled to 16 kHz mono, before cleaning.
     // Cleaned = exact segment the recognizer analyzed (16 kHz mono).
     rawWavBase64: string;

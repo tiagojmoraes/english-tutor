@@ -14,6 +14,7 @@ export type AudioQuality = {
   noiseRms: number;
   verdict: 'clear' | 'too quiet' | 'noisy room' | 'clipping';
   bad: boolean;
+  cleaningApplied: boolean; // spectral subtraction ran (noisy room only)
 };
 
 export type SegmentInfo = {
@@ -525,6 +526,11 @@ export function cleanAudio(input: Float32Array, units: string[] = []): CleanResu
   // Only refuse to grade truly unusable audio; borderline still grades
   // but the verdict is shown so Tiago sees the environment's effect.
   const bad = peak < 0.005 || snrDb < 3 || clippingPct > 5 || firstSpeech < 0;
+  // Spectral cleaning is medicine for a noisy room, not a default:
+  // deep analysis 2026-12-27 showed subtraction+gate eating fricative
+  // and nasal onsets in clean audio (Tiago's measure raw heard almost
+  // right, cleaned heard /baɪaɪʃoʊ/). Clean environment -> bypass.
+  const cleaningApplied = snrDb < 15;
   const quality: AudioQuality = {
     snrDb,
     peak,
@@ -533,6 +539,7 @@ export function cleanAudio(input: Float32Array, units: string[] = []): CleanResu
     noiseRms,
     verdict,
     bad,
+    cleaningApplied,
   };
 
   if (firstSpeech < 0 || !candidateIslands.length) {
@@ -561,29 +568,44 @@ export function cleanAudio(input: Float32Array, units: string[] = []): CleanResu
     };
   }
 
-  // Clean: spectral subtraction with silence noise profile, then a
-  // gentle gate on non-speech frames, then VAD trim (80 ms context).
-  let cleaned = spectralSubtract(hp, noiseProfile(hp, speech));
-  const crms = frameRms(cleaned);
-  let gain = 1;
-  for (let f = 0; f < crms.length; f++) {
-    const target = speech[f]
-      ? 1
-      : Math.min(1, Math.max(0.08, (crms[f] - noiseRms * 1.5) / Math.max(crms[f], 1e-6)));
-    gain += (target - gain) * 0.35; // smooth, no pumping clicks
-    for (let i = 0; i < FRAME; i++) cleaned[f * FRAME + i] *= gain;
+  // Clean only when the room is noisy: spectral subtraction with the
+  // silence noise profile, then a gentle gate on non-speech frames.
+  // In a clean room this only eats low-energy fricative/nasal onsets.
+  let cleaned = hp;
+  if (cleaningApplied) {
+    cleaned = spectralSubtract(hp, noiseProfile(hp, speech));
+    const crms = frameRms(cleaned);
+    let gain = 1;
+    for (let f = 0; f < crms.length; f++) {
+      const target = speech[f]
+        ? 1
+        : Math.min(1, Math.max(0.08, (crms[f] - noiseRms * 1.5) / Math.max(crms[f], 1e-6)));
+      gain += (target - gain) * 0.35; // smooth, no pumping clicks
+      for (let i = 0; i < FRAME; i++) cleaned[f * FRAME + i] *= gain;
+    }
   }
-  // Slice each candidate island/window with 100 ms context, peak
-  // normalize each for the recognizer.
+  // Slice each candidate island/window, then set recognizer gain.
+  // Gain target is corpus level, NOT the ceiling: peak-normalizing to
+  // 0.9 fed the fbank (x32768, Kaldi-style) far hotter than training
+  // levels and crushed onset posteriors — deep analysis 2026-12-27:
+  // -12 dB improved the first sound on nearly every sample, native
+  // included; +6 dB clipping made it worse. Speak softer, not louder.
   const pad = 0; // pre/post-roll retained in expandIsland
   const sliceCandidate = (isl: Island): Float32Array => {
     const start = Math.max(0, isl.startF * FRAME - pad);
     const end = Math.min(cleaned.length, isl.endF * FRAME + pad);
     const out = cleaned.slice(start, end);
     let cpeak = 0;
-    for (let i = 0; i < out.length; i++) cpeak = Math.max(cpeak, Math.abs(out[i]));
+    let sumSq = 0;
+    for (let i = 0; i < out.length; i++) {
+      cpeak = Math.max(cpeak, Math.abs(out[i]));
+      sumSq += out[i] * out[i];
+    }
+    const rmsOut = out.length ? Math.sqrt(sumSq / out.length) : 0;
     if (cpeak > 0) {
-      const g = 0.9 / cpeak;
+      // Peak ~0.25 and RMS ~0.03, whichever asks for less gain; cap
+      // boost so quiet noise is never amplified into fake speech.
+      const g = Math.min(0.25 / cpeak, rmsOut > 0 ? 0.03 / rmsOut : Infinity, 8);
       for (let i = 0; i < out.length; i++) out[i] *= g;
     }
     return out;

@@ -194,6 +194,10 @@ export default function SoundsScreen() {
           gop: u.gop,
           startMs: u.startMs,
           endMs: u.endMs,
+          evidenceDrop: u.evidenceDrop,
+          evidenceSub: u.evidenceSub,
+          evidenceAlt: u.evidenceAlt,
+          center: u.center,
         })),
         error: null,
         audio: {
@@ -220,6 +224,7 @@ export default function SoundsScreen() {
           speechRms: quality.speechRms,
           noiseRms: quality.noiseRms,
           verdict: quality.verdict,
+          cleaningApplied: quality.cleaningApplied,
           rawWavBase64: encodeWavBase64(raw16k, 16000),
           cleanedWavBase64: encodeWavBase64(cleanedSamples, 16000),
           wavSampleRate: 16000,
@@ -273,6 +278,7 @@ export default function SoundsScreen() {
             speechRms: null,
             noiseRms: null,
             verdict: null,
+            cleaningApplied: null,
             rawWavBase64: encodeWavBase64(
               resampleTo16k(captured.samples, captured.sampleRate),
               16000,

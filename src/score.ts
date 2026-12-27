@@ -1,11 +1,20 @@
-// CTC forced alignment (Viterbi) of the expected phoneme tokens against
-// frame log-probs, then a GOP-style score per display unit: peak log-prob
-// in the aligned span, variant-aware, logistic-graded (calibration v2).
-//
-// Honest v1 note: this is ZIPA + our alignment only. The Pronunciada system
-// (adapters + calibration on top of the same ZIPA) scores ~0.840 vs ~0.621
-// for ZIPA with standard GOP on their benchmark, so these colors are a
-// first measurement, not a calibrated judgment. Calibration comes later.
+// Pronunciation scoring, calibration v3 (deep analysis 2026-12-27).
+// ZIPA was trained on phrases, not isolated words, and its onset
+// posteriors are systematically weak — native US sheep/ship score the
+// same low ʃ as Tiago. So the grade combines three evidences:
+//  1. Peak GOP in the aligned span, logistic-graded with a center
+//     calibrated per phoneme class x position (onset fricative ceiling
+//     is real motor behavior, not learner error).
+//  2. Alignment-free CTC evidence (mini-Pronunciada): forward logP of
+//     the correct sequence vs the same sequence with this unit dropped
+//     or substituted by an accepted variant. Said sounds hurt when
+//     dropped; omitted sounds don't. Robust at word edges, and the
+//     same machinery scales to phrases/connected speech.
+//  3. Optional leading space token (▁) in alignment and forward: the
+//     model emits ▁ at utterance start and it must not compete with
+//     the first real sound.
+// Model output frames are 20 ms (Zipformer subsampling 2 over 10 ms
+// fbank shift) — rhythm durations use FRAME_MS, not 10.
 import { VOCAB, Word, unitTokens } from './words';
 
 // Accepted native/learner variants per unit (partial credit, -1 nat).
@@ -17,13 +26,53 @@ const VARIANTS: Record<string, string[]> = {
   'w': ['ʊ'], 'd': ['ɾ'],
 };
 
+export const FRAME_MS = 20; // model output frame (subsampling 2)
+const SPACE_ID = 3; // ▁ word-boundary token
+
 // Softer logistic grade from peak GOP log-prob. exp(gop) was razor-
 // harsh: a clearly-heard accented sound (peak -2.8) scored 6/100 and
-// Tiago's close "woman" (/omana/ heard) graded 14. Logistic center
-// -3.5, scale 1.2: peak 0 -> 95, -0.75 -> 91, -1.8 -> 80, -2.8 -> 64,
-// -4.6 -> 29, -9 -> 1. Correct ~75-95, accented ~50-75, absent ~0.
-export function gradeFromGop(gop: number): number {
-  return 1 / (1 + Math.exp(-(gop + 3.5) / 1.2));
+// Tiago's close "woman" (/omana/ heard) graded 14. Base logistic
+// center -3.5, scale 1.2: peak 0 -> 95, -0.75 -> 91, -1.8 -> 80,
+// -2.8 -> 64, -4.6 -> 29, -9 -> 1.
+export function gradeFromGop(gop: number, center = -3.5): number {
+  return 1 / (1 + Math.exp(-(gop - center) / 1.2));
+}
+
+// Per class x position center offsets (nats), from native controls in
+// the 2026-12-27 deep analysis: onset fricatives top out near -4.4
+// even for native US speech (sheep ʃ native -4.35, Tiago -4.37), so
+// the ruler must know that ceiling instead of calling it learner
+// error. Medial sounds keep the base center; final stops release
+// weakly and get a smaller allowance.
+const FRICATIVE = new Set(['f', 'v', 'θ', 'ð', 's', 'z', 'ʃ', 'ʒ', 'h']);
+const AFFRICATE = new Set(['tʃ', 'dʒ']);
+const NASAL = new Set(['m', 'n', 'ŋ']);
+const STOP = new Set(['p', 'b', 't', 'd', 'k', 'ɡ', 'g']);
+const APPROX = new Set(['w', 'j', 'l', 'ɹ', 'r']);
+export type Position = 'onset' | 'medial' | 'final';
+export function calibrationCenter(unit: string, pos: Position): number {
+  let offset = 0;
+  if (pos === 'onset') {
+    // Phoneme-specific, not class-wide: the measured ceiling is ʃ/θ/ð
+    // (gradual, low-energy); s/z/k/m onsets harvest look-alike peaks
+    // in wrong-word controls if given the same allowance.
+    if (unit === 'ʃ' || unit === 'θ' || unit === 'ð' || unit === 'ʒ') offset = -2.4;
+    else if (FRICATIVE.has(unit)) offset = -1.2;
+    else if (AFFRICATE.has(unit)) offset = -1.4;
+    else if (NASAL.has(unit)) offset = -0.9;
+    else if (APPROX.has(unit)) offset = -0.7;
+    else if (STOP.has(unit)) offset = -0.4;
+    else offset = -0.6; // onset vowel
+  } else if (pos === 'final') {
+    if (STOP.has(unit)) offset = -1.2;
+    else if (FRICATIVE.has(unit) || AFFRICATE.has(unit)) offset = -0.7;
+    else if (NASAL.has(unit)) offset = -0.5;
+    else offset = -0.3;
+  } else {
+    if (FRICATIVE.has(unit) || AFFRICATE.has(unit)) offset = -0.5;
+    else if (unit === 'ə' || unit === 'ɚ' || unit === 'ɝ') offset = -0.6;
+  }
+  return -3.5 + offset;
 }
 
 export type UnitScore = {
@@ -31,13 +80,20 @@ export type UnitScore = {
   score: number;
   color: 'good' | 'mid' | 'work';
   gop: number; // peak log-prob before logistic grade (debug export)
-  startMs: number | null; // aligned span, 10 ms model frames
+  startMs: number | null; // peak position, 20 ms model frames
   endMs: number | null;
+  // Alignment-free evidence (nats): logP(correct) - logP(unit dropped)
+  // and - logP(best variant substitution). Debug export / calibration.
+  evidenceDrop: number;
+  evidenceSub: number | null;
+  evidenceAlt: number; // logP(correct) - logP(best other sound here)
+  center: number; // calibration center used for this unit
 };
 export type ScoreResult = {
   units: UnitScore[];
   heard: string;
   overall: number;
+  logPPerFrame: number; // sequence evidence, debug/calibration
 };
 
 export function greedyDecode(logProbs: Float32Array, frames: number, vocabSize: number): string {
@@ -57,6 +113,46 @@ export function greedyDecode(logProbs: Float32Array, frames: number, vocabSize: 
     prev = best;
   }
   return out.join('').replaceAll('▁', ' ').trim();
+}
+
+// CTC forward log-probability of a token sequence (alignment-free).
+// Optional leading ▁: the model starts utterances with the space
+// token, so P(seq) and P(▁+seq) are combined — the first real sound
+// never has to beat the space token to count as said.
+function ctcForward(
+  tokens: number[],
+  logProbs: Float32Array,
+  frames: number,
+  vocabSize: number,
+): number {
+  const one = (seq: number[]): number => {
+    const ext: number[] = [0];
+    seq.forEach((id) => ext.push(id, 0));
+    const S = ext.length;
+    const NEG = -1e30;
+    let alpha = new Float64Array(S).fill(NEG);
+    alpha[0] = logProbs[0];
+    if (S > 1) alpha[1] = logProbs[ext[1]];
+    const lse = (a: number, b: number) => {
+      const m = Math.max(a, b);
+      return m <= NEG / 2 ? NEG : m + Math.log(Math.exp(a - m) + Math.exp(b - m));
+    };
+    for (let t = 1; t < frames; t++) {
+      const next = new Float64Array(S).fill(NEG);
+      for (let s = 0; s < S; s++) {
+        let v = alpha[s];
+        if (s - 1 >= 0) v = lse(v, alpha[s - 1]);
+        if (s - 2 >= 0 && ext[s] !== 0 && ext[s] !== ext[s - 2]) v = lse(v, alpha[s - 2]);
+        next[s] = v + logProbs[t * vocabSize + ext[s]];
+      }
+      alpha = next;
+    }
+    return S > 1 ? lse(alpha[S - 1], alpha[S - 2]) : alpha[0];
+  };
+  const plain = one(tokens);
+  const spaced = one([SPACE_ID, ...tokens]);
+  const m = Math.max(plain, spaced);
+  return m + Math.log(Math.exp(plain - m) + Math.exp(spaced - m));
 }
 
 export function scoreWord(
@@ -84,9 +180,12 @@ export function scoreWord(
       tokenUnit.push(ui);
     }
   });
-  // CTC extended sequence: blank, tok, blank, tok, ..., blank
-  const ext: number[] = [0];
-  const extToken: number[] = [-1];
+  // CTC extended sequence with OPTIONAL leading space token:
+  // blank, ▁, blank, tok, blank, tok, ..., blank. The space state may
+  // be skipped entirely (dp seeds past it), so ▁ never competes with
+  // the first real sound for the opening frames.
+  const ext: number[] = [0, SPACE_ID, 0];
+  const extToken: number[] = [-1, -1, -1];
   tokens.forEach((id, i) => {
     ext.push(id, 0);
     extToken.push(i, -1);
@@ -95,7 +194,9 @@ export function scoreWord(
   const NEG = -1e30;
   let dp = new Float64Array(S).fill(NEG);
   dp[0] = logProbs[0];
-  if (S > 1) dp[1] = logProbs[ext[1]];
+  dp[1] = logProbs[SPACE_ID];
+  dp[2] = logProbs[0];
+  if (S > 3) dp[3] = logProbs[ext[3]];
   const back: Int16Array[] = [];
   for (let t = 1; t < frames; t++) {
     const next = new Float64Array(S).fill(NEG);
@@ -149,16 +250,29 @@ export function scoreWord(
   // easy/music/ship exports (first unit 33->66, 3->41, 21->24;
   // wrong-word controls stayed below the correct word).
   const DIST_PENALTY = 0.1;
-  const peakIn = (unit: string, lo: number, hi: number, spanMinF: number, spanMaxF: number) => {
+  const peakIn = (
+    unit: string,
+    lo: number,
+    hi: number,
+    spanMinF: number,
+    spanMaxF: number,
+    pos: Position,
+  ) => {
     const ids = unitTokens(unit);
     let sum = 0;
     let peakFrame = lo;
+    // Asymmetric window: onset sounds peak LATE (gradual fricative /
+    // nasal murmur, CTC blank delay), final sounds peak EARLY. Search
+    // toward the word interior at half penalty; outward stays full.
+    const fwdPenalty = pos === 'onset' ? DIST_PENALTY / 2 : DIST_PENALTY;
+    const backPenalty = pos === 'final' ? DIST_PENALTY / 2 : DIST_PENALTY;
     for (const id of ids) {
       let best = -Infinity;
       let bestFrame = lo;
       for (let t = lo; t < hi; t++) {
-        const dist = Math.max(0, spanMinF - 2 - t, t - (spanMaxF + 2));
-        const val = logProbs[t * vocabSize + id] - DIST_PENALTY * dist;
+        const back = Math.max(0, spanMinF - 2 - t) * backPenalty;
+        const fwd = Math.max(0, t - (spanMaxF + 2)) * fwdPenalty;
+        const val = logProbs[t * vocabSize + id] - back - fwd;
         if (val > best) {
           best = val;
           bestFrame = t;
@@ -186,10 +300,57 @@ export function scoreWord(
     const ts = spans.get(ui);
     return ts?.length ? Math.max(...ts) : null;
   });
+  // Alignment-free evidence per unit: forward logP of the correct
+  // sequence vs dropped / variant-substituted at this position.
+  const logPCorrect = ctcForward(tokens, logProbs, frames, vocabSize);
+  const unitTokenRange: [number, number][] = [];
+  {
+    let at = 0;
+    word.units.forEach((unit) => {
+      const n = unitTokens(unit).length;
+      unitTokenRange.push([at, at + n]);
+      at += n;
+    });
+  }
+  // Free-substitution alternatives: if some other sound explains this
+  // position far better than the expected one, the learner said that
+  // other sound — peak harvesting must not grade it as correct.
+  const ALT_UNITS = [
+    'i', 'ɪ', 'e', 'ɛ', 'æ', 'a', 'ɑ', 'ɔ', 'o', 'ʊ', 'u', 'ʌ', 'ə', 'ɚ',
+    'p', 'b', 't', 'd', 'k', 'ɡ', 'f', 'v', 'θ', 'ð', 's', 'z', 'ʃ', 'ʒ',
+    'h', 'm', 'n', 'ŋ', 'w', 'j', 'l', 'ɹ', 'tʃ', 'dʒ', 'aɪ', 'aʊ', 'eɪ', 'oʊ',
+  ];
+  const evidence = word.units.map((unit, ui) => {
+    const [a, b] = unitTokenRange[ui];
+    const dropped = [...tokens.slice(0, a), ...tokens.slice(b)];
+    const drop = logPCorrect - ctcForward(dropped, logProbs, frames, vocabSize);
+    let sub: number | null = null;
+    for (const variant of VARIANTS[unit] ?? []) {
+      const seq = [...tokens.slice(0, a), ...unitTokens(variant), ...tokens.slice(b)];
+      const e = logPCorrect - ctcForward(seq, logProbs, frames, vocabSize);
+      if (sub === null || e < sub) sub = e;
+    }
+    let alt = Infinity;
+    for (const other of ALT_UNITS) {
+      if (other === unit || (VARIANTS[unit] ?? []).includes(other)) continue;
+      const seq = [...tokens.slice(0, a), ...unitTokens(other), ...tokens.slice(b)];
+      const e = logPCorrect - ctcForward(seq, logProbs, frames, vocabSize);
+      if (e < alt) alt = e;
+    }
+    return { drop, sub, alt };
+  });
+
   const unitScores: UnitScore[] = word.units.map((unit, ui) => {
+    const pos: Position =
+      ui === 0 ? 'onset' : ui === word.units.length - 1 ? 'final' : 'medial';
+    const center = calibrationCenter(unit, pos);
+    const ev = evidence[ui];
     const ts = spans.get(ui);
     if (!ts?.length)
-      return { unit, score: gradeFromGop(-12), color: 'work' as const, gop: -12, startMs: null, endMs: null };
+      return {
+        unit, score: gradeFromGop(-12, center), color: 'work' as const, gop: -12,
+        startMs: null, endMs: null, evidenceDrop: ev.drop, evidenceSub: ev.sub, evidenceAlt: ev.alt, center,
+      };
     const min = spanMin[ui]!;
     const max = spanMax[ui]!;
     // Boundaries at the nearest *separated* neighbor span. When the
@@ -217,15 +378,47 @@ export function scoreWord(
     if (ui > 0 && lo === 0) lo = Math.max(0, min - 2);
     lo = Math.min(lo, min);
     hi = Math.max(hi, max + 1);
-    let { gop, peakFrame } = peakIn(unit, lo, Math.max(hi, lo + 1), min, max);
+    // Cap the search window: an onset peak lives within ~240 ms of
+    // its aligned span; wider windows harvest look-alike peaks from
+    // other sounds (wrong-word controls graded high that way).
+    lo = Math.max(lo, min - 12);
+    hi = Math.min(hi, max + 13);
+    let { gop, peakFrame } = peakIn(unit, lo, Math.max(hi, lo + 1), min, max, pos);
     for (const variant of VARIANTS[unit] ?? []) {
-      const v = peakIn(variant, lo, Math.max(hi, lo + 1), min, max);
+      const v = peakIn(variant, lo, Math.max(hi, lo + 1), min, max, pos);
       if (v.gop - 1.0 > gop) {
         gop = v.gop - 1.0;
         peakFrame = v.peakFrame;
       }
     }
-    const score = gradeFromGop(gop);
+    // Blend calibrated peak GOP with alignment-free evidence. A said
+    // sound makes dropping it expensive (drop evidence >> 0); an
+    // omitted/wrong sound barely changes sequence likelihood. Variant
+    // substitution close to correct (sub evidence near 0 or negative)
+    // means a native-like alternate was said — partial credit, never
+    // full: the evidence grade reads the better of drop/sub stories.
+    const gopGrade = gradeFromGop(gop, center);
+    // Drop evidence is class/position biased too: the model prefers
+    // dropping a native onset ʃ (evidence ~-1 even when said), while a
+    // said medial vowel costs ~+2 to drop. Shift the evidence center
+    // by the same ceiling logic as the GOP calibration.
+    const evShift =
+      pos === 'onset' && (unit === 'ʃ' || unit === 'θ' || unit === 'ð' || unit === 'ʒ') ? 3.0
+      : pos === 'onset' && (FRICATIVE.has(unit) || AFFRICATE.has(unit)) ? 1.5
+      : pos === 'onset' ? 1.0
+      : pos === 'final' && STOP.has(unit) ? 1.5
+      : FRICATIVE.has(unit) || AFFRICATE.has(unit) ? 1.0
+      : 0;
+    const dropGrade = 1 / (1 + Math.exp(-(ev.drop + evShift - 1.5) / 2.5));
+    const subGrade =
+      ev.sub === null ? 0 : 0.75 / (1 + Math.exp(-(-ev.sub - 0.5) / 2.5));
+    const evidenceGrade = Math.max(dropGrade, subGrade);
+    let score = 0.6 * gopGrade + 0.4 * evidenceGrade;
+    // Free-substitution veto, mild: alt evidence is negative even for
+    // correct sounds at this motor's ceiling, so only an extreme
+    // alternative (another sound explains the position >5 nats
+    // better) caps the unit.
+    if (ev.alt < -8) score *= 0.8;
     const color = score >= 0.65 ? 'good' : score >= 0.35 ? 'mid' : 'work';
     return {
       unit,
@@ -233,9 +426,13 @@ export function scoreWord(
       color,
       gop,
       // Real onset: where the unit's peak actually sits, not where
-      // the alignment parked it in the context frames.
-      startMs: peakFrame * 10,
-      endMs: (Math.max(max, peakFrame) + 1) * 10,
+      // the alignment parked it in the context frames. 20 ms frames.
+      startMs: peakFrame * FRAME_MS,
+      endMs: (Math.max(max, peakFrame) + 1) * FRAME_MS,
+      evidenceDrop: ev.drop,
+      evidenceSub: ev.sub,
+      evidenceAlt: ev.alt,
+      center,
     };
   });
   // Overall: mean with the weakest unit at half weight — one hard sound
@@ -253,5 +450,10 @@ export function scoreWord(
   const overall =
     unitScores.reduce((a, u, i) => a + u.score * weights[i], 0) /
     weights.reduce((a, w) => a + w, 0);
-  return { units: unitScores, heard: greedyDecode(logProbs, frames, vocabSize), overall };
+  return {
+    units: unitScores,
+    heard: greedyDecode(logProbs, frames, vocabSize),
+    overall,
+    logPPerFrame: logPCorrect / Math.max(frames, 1),
+  };
 }
