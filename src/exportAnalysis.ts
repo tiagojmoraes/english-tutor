@@ -12,6 +12,7 @@
 //     open('raw.wav','wb').write(base64.b64decode(d['audio']['rawWavBase64']))"
 import { Platform } from 'react-native';
 import type { ThreeAnalyses } from './analyses';
+import type { AttemptEvidence, CombinedDecision } from './attempts';
 
 function fs(): any {
   return require('expo-file-system/legacy');
@@ -84,6 +85,8 @@ export type AnalysisReport = {
   hasReference?: boolean; // bundled native reference exists for this word
   heard: string | null;
   analyses?: ThreeAnalyses | null; // semantic / whole word / phonetic + bottleneck
+  attemptHistory?: AttemptEvidence[]; // every sample of this word this sitting
+  combinedDecision?: CombinedDecision | null; // doubt-repeat second-sample verdict
   units: {
     unit: string;
     score: number; // 0..100

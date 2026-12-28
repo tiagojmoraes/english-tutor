@@ -7,6 +7,7 @@ import { clearStep, markStep, readLastStep } from './diag';
 import { ScoreResult, scoreWord } from './score';
 import { acousticEvidence } from './spectral';
 import { ThreeAnalyses, analysisLines, buildAnalyses } from './analyses';
+import { AttemptEvidence, CombinedDecision, combineAttempts } from './attempts';
 import { saveAttempt } from './db';
 import { CapturedAudio, readCapturedWav, recordingUri } from './audioCapture';
 import { playPronunciation } from './pronounce';
@@ -37,6 +38,13 @@ export default function SoundsScreen() {
   const [word, setWord] = useState<Word>(() => WORDS[0]);
   const [result, setResult] = useState<ScoreResult | null>(null);
   const [analyses, setAnalyses] = useState<ThreeAnalyses | null>(null);
+  const [combined, setCombined] = useState<CombinedDecision | null>(null);
+  // Doubt-repeat (Tiago): a repeat is a second sample, not the same
+  // exam — nobody speaks identically twice. Attempts tracked per
+  // word for the sitting (exported); the live sequence resets when
+  // he leaves the word, so stale doubt never combines across words.
+  const attemptsByWord = useRef<Map<string, AttemptEvidence[]>>(new Map());
+  const attemptSequence = useRef<AttemptEvidence[]>([]);
   const [error, setError] = useState('');
   const [stepText, setStepText] = useState('');
   const [lastStep, setLastStep] = useState('');
@@ -217,7 +225,33 @@ export default function SoundsScreen() {
       if (!scored.units.length) throw new Error('No sounds scored');
       await markStep('Showing grade…');
       setStepText('Showing grade…');
-      setResult(scored);
+      const history = attemptsByWord.current.get(word.text) ?? [];
+      const evidence: AttemptEvidence = {
+        attempt: history.length + 1,
+        word: word.text,
+        verdict: scored.identityVerdict,
+        identity: scored.identity,
+        overallRaw: scored.overallRaw,
+        layerTotal: scored.identityFeatures.layerTotal,
+        layerDoubtThreshold: scored.identityFeatures.layerDoubtThreshold,
+        layerBlockThreshold: scored.identityFeatures.layerBlockThreshold,
+        namedWord: scored.identityFeatures.namedWord,
+        heard: scored.heard,
+        at: new Date().toISOString(),
+      };
+      attemptsByWord.current.set(word.text, [...history, evidence]);
+      attemptSequence.current = [...attemptSequence.current, evidence];
+      const decision = combineAttempts(attemptSequence.current);
+      setCombined(decision);
+      // Second sample resolved the doubt: present the combined pass
+      // (mean raw grade, variation averaged, never punished).
+      const presented =
+        decision.status === 'pass' && decision.combinedGrade !== null
+          ? { ...scored, identityVerdict: 'ok' as const, overall: decision.combinedGrade }
+          : decision.status === 'block' && scored.identityVerdict !== 'wrong'
+            ? { ...scored, identityVerdict: 'wrong' as const, overall: Math.min(scored.overallRaw, 0.25) }
+            : scored;
+      setResult(presented);
       const three = buildAnalyses(word, scored, segment, spectralDistance);
       setAnalyses(three);
       // Debug export bundle: raw + cleaned audio, scores with timing,
@@ -231,15 +265,17 @@ export default function SoundsScreen() {
         word: word.text,
         focus: word.focus,
         ipaUnits: word.units,
-        overallGrade: Math.round(scored.overall * 100),
+        overallGrade: Math.round(presented.overall * 100),
         overallRawGrade: Math.round(scored.overallRaw * 100),
         identity: scored.identity,
-        identityVerdict: scored.identityVerdict,
+        identityVerdict: presented.identityVerdict,
         identityFeatures: scored.identityFeatures,
         spectralDistance,
         hasReference: spectralDistance !== null,
         heard: scored.heard,
         analyses: three,
+        attemptHistory: attemptsByWord.current.get(word.text) ?? [],
+        combinedDecision: decision,
         units: scored.units.map((u) => ({
           unit: u.unit,
           score: Math.round(u.score * 100),
@@ -292,7 +328,7 @@ export default function SoundsScreen() {
         proofReports.current[proofIndexRef.current] = lastReport.current;
       }
       setTimeout(() => {
-        saveAttempt(word.text, word.focus, scored.overall, scored.heard, JSON.stringify(scored.units));
+        saveAttempt(word.text, word.focus, presented.overall, scored.heard, JSON.stringify(scored.units));
       }, 300);
     } catch (e) {
       try { stream.stop(); } catch { /* ignore */ }
@@ -362,6 +398,7 @@ export default function SoundsScreen() {
     setError('');
     setResult(null);
     setAnalyses(null);
+    setCombined(null);
     setHasExport(false);
     setExportMsg('');
     lastReport.current = null;
@@ -412,8 +449,10 @@ export default function SoundsScreen() {
   }, [phase]);
 
   const nextWord = useCallback(() => {
+    attemptSequence.current = [];
     setResult(null);
     setAnalyses(null);
+    setCombined(null);
     setError('');
     setListenMsg('');
     setHasExport(false);
@@ -435,12 +474,14 @@ export default function SoundsScreen() {
   }, [proofIndex]);
 
   const startProof = useCallback(() => {
+    attemptSequence.current = [];
     proofReports.current = PROOF_WORDS.map(() => null);
     setProofDone(false);
     setProofIndex(0);
     setWord(PROOF_WORDS[0]);
     setResult(null);
     setAnalyses(null);
+    setCombined(null);
     setError('');
     setListenMsg('');
     setHasExport(false);
@@ -449,10 +490,12 @@ export default function SoundsScreen() {
   }, []);
 
   const exitProof = useCallback(() => {
+    attemptSequence.current = [];
     setProofIndex(null);
     setProofDone(false);
     setResult(null);
     setAnalyses(null);
+    setCombined(null);
     setError('');
     setHasExport(false);
     setExportMsg('');
@@ -667,7 +710,9 @@ export default function SoundsScreen() {
               Only a passed identity earns sound-by-sound bars. */}
           {result && result.heard && result.identityVerdict === 'wrong' && (
             <Text style={[styles.body, styles.center]}>
-              {`I didn't understand — that wasn't the word.\nListen, then say “${word.text}” again.`}
+{combined && combined.attempts > 1 && combined.guidance
+                ? combined.guidance
+                : `I didn't understand — that wasn't the word.\nListen, then say “${word.text}” again.`}
             </Text>
           )}
           {result && result.heard && weakest && result.identityVerdict !== 'wrong' && (
@@ -701,11 +746,14 @@ export default function SoundsScreen() {
                 })}
               </View>
               <Text style={[styles.body, styles.center]}>
-                {result.identityVerdict === 'borderline'
-                  ? "I'm not sure that was the word.\nListen and say it again."
-                  : weakest.color === 'good'
-                    ? 'That sounded clear. Beautiful.'
-                    : `I understood you.\nLet's work on this sound: ${weakest.unit}`}
+                {combined && combined.attempts > 1 && combined.guidance
+                  ? combined.guidance
+                  : result.identityVerdict === 'borderline'
+                    ? combined?.guidance ??
+                      "I'm not sure that was the word.\nListen and say it again."
+                    : weakest.color === 'good'
+                      ? 'That sounded clear. Beautiful.'
+                      : `I understood you.\nLet's work on this sound: ${weakest.unit}`}
               </Text>
             </>
           )}
