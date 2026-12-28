@@ -111,9 +111,11 @@ export function buildAnalyses(
         neighbor: scored.identityFeatures.layerNeighbor,
         total: scored.identityFeatures.layerTotal,
         decision:
-          scored.identityFeatures.layerTotal >= 7
+          scored.identityFeatures.layerTotal >=
+          scored.identityFeatures.layerBlockThreshold
             ? 'block'
-            : scored.identityFeatures.layerTotal === 6
+            : scored.identityFeatures.layerTotal >=
+                scored.identityFeatures.layerDoubtThreshold
               ? 'borderline'
               : 'pass',
       },

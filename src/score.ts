@@ -175,15 +175,19 @@ export type ScoreResult = {
     nuclei: number;
     extraNuclei: number;
     neighborSuspect: number; // 0/1 for export
-    // Layered semantic wall (gate v7, 2026-12-27): five sieves vote
-    // against identity; no layer alone convicts. >=7 wrong cap25,
-    // 6 borderline cap35, <=5 passes this sieve (existing wall stays).
+    // Layered semantic wall (gate v7-v9, 2026-12-27): five sieves
+    // vote against identity; no layer alone convicts. Total >=
+    // block threshold wrong cap25, >= doubt threshold borderline
+    // cap35 (7/6 with spectral reference, 6/5 without — absent
+    // layer redistributes weight, v9).
     layerStructure: number;
     layerSequence: number;
     layerFrequency: number;
     layerLanguage: number;
     layerNeighbor: number;
     layerTotal: number;
+    layerBlockThreshold: number;
+    layerDoubtThreshold: number;
     // Gate v8: free-decode naming — best dictionary word explaining
     // the sound and its CTC margin over the target.
     namedWord: string;
@@ -909,6 +913,8 @@ export function scoreWord(
     layerLanguage: 0,
     layerNeighbor: 0,
     layerTotal: 0,
+    layerBlockThreshold: 7,
+    layerDoubtThreshold: 6,
     namedWord: '',
     namedDelta: 0,
   };
@@ -984,11 +990,18 @@ export function scoreWord(
     durationPenalty +
     0.65;
   const identity = 1 / (1 + Math.exp(-z));
-  // Layered wall v8, exactly as prototyped in chat bench
-  // (workspace/proof/bench/layered-wall-v8-chat-test.md): strong
-  // structure/sequence votes + free-decode naming capped at 2.
-  // seven/six and estoico/young blocked at 7; 24 correct words
-  // none blocked (22 pass, this/cat doubt at 6).
+  // Layered wall v9 (Tiago-approved refinement, 2026-12-27):
+  // v8 strong structure/sequence + naming, plus — absent frequency
+  // layer redistributes weight (no reference: block >=6, doubt
+  // >=5 instead of silent 0 = approval); proportional structure
+  // (extra nucleus on a 1-syllable word with far decode, or >=3
+  // extra heard tokens); neighbor strong margin votes past the
+  // cap of 2; added final vowel votes in language without needing
+  // another counter; earlier honest doubt. Ceiling-sound words
+  // (θ/ð/ʃ/…) are guarded: the engine under-hears them even from
+  // natives, so proportional/language votes skip them.
+  // Bench: session6b bit/box doubt, learn/waitin' blocked;
+  // correct 24 none blocked; prior tricks blocked/thought doubt.
   {
     const VOWELS = new Set(['i','ɪ','e','ɛ','æ','a','ɑ','ɔ','o','ʊ','u','ʌ','ə','ɚ','ɝ','aɪ','aʊ','ɔɪ','eɪ','oʊ']);
     const extraNuclei = Math.max(0, identityFeatures.extraNuclei);
@@ -1001,29 +1014,50 @@ export function scoreWord(
     identityFeatures.namedDelta = naming.namedDelta;
     const expectedSyllables = word.units.filter((u) => VOWELS.has(u)).length;
     const nucleiDiff = identityFeatures.nuclei - expectedSyllables;
+    const wd = identityFeatures.weightedHeardDistance - 0.35 * ceilingFrac;
+    const heardExcess =
+      identityFeatures.heardTokens - identityFeatures.targetTokens;
     identityFeatures.layerStructure = Math.max(
       extraNuclei >= 1 ? 3 : 0,
       nucleiDiff >= 3 ? 4 : nucleiDiff >= 2 ? 2 : 0,
+      heardExcess >= 3 ? 2 : 0,
+      ceilingFrac < 0.5 && identity >= 0.55 && expectedSyllables <= 1 &&
+        nucleiDiff >= 1 && wd >= 0.85
+        ? 1
+        : 0,
     );
-    const wd = identityFeatures.weightedHeardDistance - 0.35 * ceilingFrac;
     identityFeatures.layerSequence =
       (wd >= 1 ? 3 : wd >= 0.8 ? 2 : wd >= 0.6 ? 1 : 0) +
       (identity < 0.55 ? 2 : identity < 0.7 ? 1 : 0);
     identityFeatures.layerFrequency =
       spectralDist !== null && spectralDist > 0.55 ? 1 : 0;
+    const finalVowelAdded =
+      VOWELS.has(heardLast) && !VOWELS.has(finalUnit);
     identityFeatures.layerLanguage =
-      (extraNuclei >= 1 && VOWELS.has(heardLast) && !VOWELS.has(finalUnit) ? 1 : 0) +
+      (finalVowelAdded &&
+      (extraNuclei >= 1 ||
+        (ceilingFrac < 0.5 && identity >= 0.55 && wd >= 0.8))
+        ? 1
+        : 0) +
       (heard.includes('ɾ') ? 1 : 0);
     const namedAdj = naming.namedDelta - 10 * ceilingFrac;
-    identityFeatures.layerNeighbor = Math.min(
-      2,
-      (namedAdj >= 6 ? 3 : namedAdj >= 3 ? 2 : namedAdj >= 1.5 ? 1 : 0) +
-        (identityFeatures.deltaNeighborExpandedPerToken <= -0.7 ? 1 : 0),
-    );
+    const neighborStrong =
+      namedAdj >= 4.5 &&
+      identityFeatures.weightedHeardDistance >= 0.9 && identity >= 0.55 ? 1 : 0;
+    identityFeatures.layerNeighbor =
+      Math.min(
+        2,
+        (namedAdj >= 6 ? 3 : namedAdj >= 3 ? 2 : namedAdj >= 1.5 ? 1 : 0) +
+          (identityFeatures.deltaNeighborExpandedPerToken <= -0.7 ? 1 : 0),
+      ) + neighborStrong;
     identityFeatures.layerTotal =
       identityFeatures.layerStructure + identityFeatures.layerSequence +
       identityFeatures.layerFrequency + identityFeatures.layerLanguage +
       identityFeatures.layerNeighbor;
+    if (spectralDist === null) {
+      identityFeatures.layerBlockThreshold = 6;
+      identityFeatures.layerDoubtThreshold = 5;
+    }
   }
   // Process inversion (Tiago, 2026-12-27): two analyses — whole
   // word first (semantic identity: is this the word that was
@@ -1054,7 +1088,7 @@ export function scoreWord(
   const spectralBorderline =
     spectralDist !== null && spectralDist > 0.59 && identity < 0.8;
   const identityVerdict: IdentityVerdict =
-    identityFeatures.layerTotal >= 7 ||
+    identityFeatures.layerTotal >= identityFeatures.layerBlockThreshold ||
     identityFeatures.extraSyllableSuspect === 1 ||
     (!spectralStrong &&
       (identity < 0.15 ||
@@ -1068,7 +1102,7 @@ export function scoreWord(
     // -0.49; no correct corpus/native word graded under 61 raw).
         (overallRaw <= 0.58 && identityFeatures.deltaAltPerFrame < -0.35)))
       ? 'wrong'
-      : identityFeatures.layerTotal === 6 ||
+      : identityFeatures.layerTotal >= identityFeatures.layerDoubtThreshold ||
           identity < 0.28 ||
           identityFeatures.minimalPairSuspect === 1 ||
           identityFeatures.neighborSuspect === 1 ||
